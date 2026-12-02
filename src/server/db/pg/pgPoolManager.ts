@@ -412,13 +412,37 @@ export class PgPoolManager {
       fs.writeFileSync(ownerLockPath, String(process.pid), 'utf8');
       this.pgliteOwnerLockPath = ownerLockPath;
 
-      this.pglite = await PGlite.create({
-        dataDir: targetDir,
-        parsers: {
-          20: parsePgInt8,
-          1700: parsePgNumeric,
-        },
-      });
+      try {
+        this.pglite = await PGlite.create({
+          dataDir: targetDir,
+          parsers: {
+            20: parsePgInt8,
+            1700: parsePgNumeric,
+          },
+        });
+      } catch (initErr: any) {
+        if (this.plan.env === 'production') {
+          throw initErr;
+        }
+        const quarantineDir = `${targetDir}.corrupt.${Date.now()}`;
+        console.warn(
+          `[PgPoolManager] PGlite failed to resume ${this.plan.env} dataDir (${initErr?.message || initErr}). Moving corrupt state to ${quarantineDir} and re-initializing cleanly.`
+        );
+        try {
+          fs.renameSync(targetDir, quarantineDir);
+        } catch {
+          fs.rmSync(targetDir, { recursive: true, force: true });
+        }
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.writeFileSync(ownerLockPath, String(process.pid), 'utf8');
+        this.pglite = await PGlite.create({
+          dataDir: targetDir,
+          parsers: {
+            20: parsePgInt8,
+            1700: parsePgNumeric,
+          },
+        });
+      }
       this.isSharedMemoryInstance = false;
     }
 
