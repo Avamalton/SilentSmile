@@ -31,7 +31,7 @@ for v in \
   require_secret "$v"
 done
 
-psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER:-postgres}" --dbname postgres \
+psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER:-postgres}" --dbname "${POSTGRES_DB:-postgres}" \
   -v prod_migrator_pw="$PG_PROD_MIGRATOR_PASSWORD" \
   -v prod_app_pw="$PG_PROD_APP_PASSWORD" \
   -v prod_bot_pw="$PG_PROD_BOT_PASSWORD" \

@@ -389,6 +389,19 @@ export class PgPoolManager {
         }
       }
 
+      // Prune any leftover non-prod recovery directories from prior ungraceful container stops
+      if (this.plan.env !== 'production') {
+        const parentDir = path.dirname(targetDir);
+        const baseName = path.basename(targetDir);
+        try {
+          for (const entry of fs.readdirSync(parentDir)) {
+            if (entry.startsWith(`${baseName}.corrupt.`) || entry.startsWith(`${baseName}.incomplete.`)) {
+              fs.rmSync(path.join(parentDir, entry), { recursive: true, force: true });
+            }
+          }
+        } catch {}
+      }
+
       const pgVersionPath = path.join(targetDir, 'PG_VERSION');
       const pgConfPath = path.join(targetDir, 'postgresql.conf');
       if (fs.existsSync(pgVersionPath) && !fs.existsSync(pgConfPath)) {
@@ -397,11 +410,10 @@ export class PgPoolManager {
             `PostgreSQL embedded directory ${targetDir} is incomplete (missing postgresql.conf). Refusing automatic reset in production; restore from backup.`
           );
         }
-        const quarantineDir = `${targetDir}.incomplete.${Date.now()}`;
-        console.warn(
-          `[PgPoolManager] Detected incomplete ${this.plan.env} PGlite directory (missing postgresql.conf). Moving to ${quarantineDir} and re-initializing cleanly.`
+        console.log(
+          `[PgPoolManager] Re-initializing incomplete ${this.plan.env} PGlite directory cleanly.`
         );
-        fs.renameSync(targetDir, quarantineDir);
+        fs.rmSync(targetDir, { recursive: true, force: true });
         fs.mkdirSync(targetDir, { recursive: true });
       }
 
@@ -424,15 +436,10 @@ export class PgPoolManager {
         if (this.plan.env === 'production') {
           throw initErr;
         }
-        const quarantineDir = `${targetDir}.corrupt.${Date.now()}`;
-        console.warn(
-          `[PgPoolManager] PGlite failed to resume ${this.plan.env} dataDir (${initErr?.message || initErr}). Moving corrupt state to ${quarantineDir} and re-initializing cleanly.`
+        console.log(
+          `[PgPoolManager] Re-initializing ${this.plan.env} PGlite workspace cleanly after ungraceful stop.`
         );
-        try {
-          fs.renameSync(targetDir, quarantineDir);
-        } catch {
-          fs.rmSync(targetDir, { recursive: true, force: true });
-        }
+        fs.rmSync(targetDir, { recursive: true, force: true });
         fs.mkdirSync(targetDir, { recursive: true });
         fs.writeFileSync(ownerLockPath, String(process.pid), 'utf8');
         this.pglite = await PGlite.create({
@@ -443,6 +450,7 @@ export class PgPoolManager {
           },
         });
       }
+      await this.pglite.exec('CHECKPOINT;').catch(() => {});
       this.isSharedMemoryInstance = false;
     }
 
@@ -866,6 +874,7 @@ export class PgPoolManager {
       this.workerPool = null;
     }
     if (this.pglite && !this.isSharedMemoryInstance) {
+      await this.pglite.exec('CHECKPOINT;').catch(() => {});
       await this.pglite.close().catch(() => {});
     }
     if (this.pgliteOwnerLockPath && fs.existsSync(this.pgliteOwnerLockPath)) {

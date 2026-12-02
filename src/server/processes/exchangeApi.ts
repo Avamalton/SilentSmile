@@ -217,7 +217,7 @@ export async function startExchangeApi() {
   app.use(cookieParser());
 
   const server = http.createServer(app);
-  const { broadcastWsTopic } = createWsGateway(server, enableViteHmr);
+  const { wss, broadcastWsTopic } = createWsGateway(server, enableViteHmr);
 
   // =========================================================================
   // MODE A: DISTRIBUTED MULTI-CONTAINER ECS (TRADING_ENGINE_URL configured)
@@ -360,7 +360,13 @@ export async function startExchangeApi() {
       marketBridge.stop();
       monitor.stop();
       await engineRpc.markWorkerStopped(workerId).catch(() => {});
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch {}
+      }
+      wss.close();
+      (server as any).closeAllConnections?.();
       server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1500).unref();
     };
     process.on('SIGTERM', () => void shutdown());
     process.on('SIGINT', () => void shutdown());
@@ -541,11 +547,23 @@ export async function startExchangeApi() {
     }
   };
 
+  let shuttingDown = false;
   const gracefulShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => process.exit(0), 2500);
+    forceTimer.unref();
+
     cleanupChildren();
     await heartbeatService.markStopped(workerId).catch(() => {});
-    await new Promise<void>((resolve) => server.close(() => resolve()));
     await dbManager.close().catch(() => {});
+    for (const client of wss.clients) {
+      try { client.terminate(); } catch {}
+    }
+    wss.close();
+    (server as any).closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    clearTimeout(forceTimer);
     process.exit(0);
   };
 
