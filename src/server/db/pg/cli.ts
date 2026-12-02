@@ -128,11 +128,13 @@ async function main() {
         );
     }
   } finally {
-    await dbMgr.close();
+    await dbMgr.close().catch(() => {});
   }
+  process.exit(process.exitCode ?? 0);
 }
 
 main().catch((err) => {
-  console.error('[PG CLI Error]:', err);
+  console.error('[PG CLI Error]:', err?.message || err);
+  if (err?.stack) console.error(err.stack);
   process.exit(1);
 });

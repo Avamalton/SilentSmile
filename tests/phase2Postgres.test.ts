@@ -223,6 +223,22 @@ describe('Phase 2 — PostgreSQL Migration, Environment Isolation, ACID Locking 
 
       const reApplied = await runPgMigrations(dbMgr, { skipAutoMigrate: false });
       expect(reApplied.appliedVersions).toEqual([3]);
+
+      // Least-privilege runtime role (no CREATE privilege on schema public) must succeed with skipAutoMigrate=true
+      await dbMgr.execScript(`
+        CREATE ROLE ss_test_app_nocreate WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        GRANT USAGE ON SCHEMA public TO ss_test_app_nocreate;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ss_test_app_nocreate;
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO ss_test_app_nocreate;
+      `);
+      await dbMgr.runInTransaction(async () => {
+        await dbMgr.execScript('SET LOCAL ROLE ss_test_app_nocreate');
+        const check = await runPgMigrations(dbMgr, { skipAutoMigrate: true });
+        expect(check.appliedVersions).toEqual([]);
+        const statusCheck = await getMigrationStatus(dbMgr);
+        expect(statusCheck.applied).toHaveLength(3);
+      });
     } finally {
       await dbMgr.close();
     }

@@ -502,6 +502,18 @@ var PgPoolManager = class {
           }
         }
       }
+      if (this.plan.env !== "production") {
+        const parentDir = path2.dirname(targetDir);
+        const baseName = path2.basename(targetDir);
+        try {
+          for (const entry of fs.readdirSync(parentDir)) {
+            if (entry.startsWith(`${baseName}.corrupt.`) || entry.startsWith(`${baseName}.incomplete.`)) {
+              fs.rmSync(path2.join(parentDir, entry), { recursive: true, force: true });
+            }
+          }
+        } catch {
+        }
+      }
       const pgVersionPath = path2.join(targetDir, "PG_VERSION");
       const pgConfPath = path2.join(targetDir, "postgresql.conf");
       if (fs.existsSync(pgVersionPath) && !fs.existsSync(pgConfPath)) {
@@ -510,11 +522,10 @@ var PgPoolManager = class {
             `PostgreSQL embedded directory ${targetDir} is incomplete (missing postgresql.conf). Refusing automatic reset in production; restore from backup.`
           );
         }
-        const quarantineDir = `${targetDir}.incomplete.${Date.now()}`;
-        console.warn(
-          `[PgPoolManager] Detected incomplete ${this.plan.env} PGlite directory (missing postgresql.conf). Moving to ${quarantineDir} and re-initializing cleanly.`
+        console.log(
+          `[PgPoolManager] Re-initializing incomplete ${this.plan.env} PGlite directory cleanly.`
         );
-        fs.renameSync(targetDir, quarantineDir);
+        fs.rmSync(targetDir, { recursive: true, force: true });
         fs.mkdirSync(targetDir, { recursive: true });
       }
       const stalePidFile = path2.join(targetDir, "postmaster.pid");
@@ -523,12 +534,33 @@ var PgPoolManager = class {
       }
       fs.writeFileSync(ownerLockPath, String(process.pid), "utf8");
       this.pgliteOwnerLockPath = ownerLockPath;
-      this.pglite = await PGlite.create({
-        dataDir: targetDir,
-        parsers: {
-          20: parsePgInt8,
-          1700: parsePgNumeric
+      try {
+        this.pglite = await PGlite.create({
+          dataDir: targetDir,
+          parsers: {
+            20: parsePgInt8,
+            1700: parsePgNumeric
+          }
+        });
+      } catch (initErr) {
+        if (this.plan.env === "production") {
+          throw initErr;
         }
+        console.log(
+          `[PgPoolManager] Re-initializing ${this.plan.env} PGlite workspace cleanly after ungraceful stop.`
+        );
+        fs.rmSync(targetDir, { recursive: true, force: true });
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.writeFileSync(ownerLockPath, String(process.pid), "utf8");
+        this.pglite = await PGlite.create({
+          dataDir: targetDir,
+          parsers: {
+            20: parsePgInt8,
+            1700: parsePgNumeric
+          }
+        });
+      }
+      await this.pglite.exec("CHECKPOINT;").catch(() => {
       });
       this.isSharedMemoryInstance = false;
     }
@@ -887,6 +919,8 @@ var PgPoolManager = class {
       this.workerPool = null;
     }
     if (this.pglite && !this.isSharedMemoryInstance) {
+      await this.pglite.exec("CHECKPOINT;").catch(() => {
+      });
       await this.pglite.close().catch(() => {
       });
     }
@@ -1068,7 +1102,15 @@ async function runPgMigrations(dbMgr, options = {}) {
     if (plan.driver === "pg") {
       await dbMgr.query("SELECT pg_advisory_xact_lock(707458901)");
     }
-    await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+    const regRow = await dbMgr.queryOne(
+      "SELECT to_regclass('public.schema_migrations') AS reg"
+    );
+    if (!regRow?.reg) {
+      if (skipAutoMigrate) {
+        throw new PendingProductionMigrationError(defs.map((d) => d.version));
+      }
+      await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+    }
     const existingRows = await dbMgr.query(
       "SELECT version, name, checksum, environment, applied_at_ms, execution_ms FROM schema_migrations ORDER BY version ASC"
     );
@@ -1106,12 +1148,39 @@ async function runPgMigrations(dbMgr, options = {}) {
         `Database belongs to environment "${envMeta.environment}" (${envMeta.expected_database}) but runtime is configured as "${plan.env}". Cross-environment contamination blocked.`
       );
     }
-    await dbMgr.execute(
-      `INSERT INTO db_environment_metadata (id, environment, expected_database)
-       VALUES (1, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
-      [plan.env, plan.profile.databaseName]
-    );
+    if (!skipAutoMigrate) {
+      await dbMgr.execute(
+        `INSERT INTO db_environment_metadata (id, environment, expected_database)
+         VALUES (1, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
+        [plan.env, plan.profile.databaseName]
+      );
+      if (plan.driver === "pg") {
+        const envTag = plan.env === "production" ? "prod" : plan.env === "development" ? "dev" : "testnet";
+        const appRole = `ss_${envTag}_app`;
+        const botRole = `ss_${envTag}_bot`;
+        await dbMgr.execScript(`
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${appRole}') THEN
+              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${appRole};
+              GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO ${appRole};
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${botRole}') THEN
+              GRANT SELECT, INSERT, UPDATE ON
+                bot_jobs, worker_heartbeats, outbox_events,
+                volume_bots, volume_bot_orders, volume_bot_trades, volume_bot_logs,
+                volume_bot_sim_events, mm_bots, cryptographic_audit_logs
+              TO ${botRole};
+              REVOKE ALL ON
+                users, user_sessions, api_keys, kyc_applications, schema_migrations, db_backup_history
+              FROM ${botRole};
+            END IF;
+          END
+          $$;
+        `);
+      }
+    }
   });
   return { appliedVersions, environment: plan.env };
 }
@@ -12443,7 +12512,7 @@ async function startExchangeApi() {
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
   const server = http.createServer(app);
-  const { broadcastWsTopic } = createWsGateway(server, enableViteHmr);
+  const { wss, broadcastWsTopic } = createWsGateway(server, enableViteHmr);
   if (externalTradingEngineUrl) {
     const monitor = new EventLoopMonitor(20);
     const engineRpc = new TradingEngineRpcClient(externalTradingEngineUrl, "exchange-api");
@@ -12576,7 +12645,16 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
       monitor.stop();
       await engineRpc.markWorkerStopped(workerId).catch(() => {
       });
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+        }
+      }
+      wss.close();
+      server.closeAllConnections?.();
       server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1500).unref();
     };
     process.on("SIGTERM", () => void shutdown());
     process.on("SIGINT", () => void shutdown());
@@ -12731,13 +12809,27 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
       }
     }
   };
+  let shuttingDown = false;
   const gracefulShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => process.exit(0), 2500);
+    forceTimer.unref();
     cleanupChildren();
     await heartbeatService.markStopped(workerId).catch(() => {
     });
-    await new Promise((resolve) => server.close(() => resolve()));
     await dbManager.close().catch(() => {
     });
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+      }
+    }
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+    clearTimeout(forceTimer);
     process.exit(0);
   };
   process.on("exit", cleanupChildren);

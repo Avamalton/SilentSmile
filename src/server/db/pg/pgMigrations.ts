@@ -103,9 +103,23 @@ export async function getMigrationStatus(dbMgr: DatabaseManager): Promise<{
   checksumMismatches: Array<{ version: number; name: string; expected: string; actual: string }>;
 }> {
   const plan = dbMgr.getConnectionPlan();
-  await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
-
   const defs = loadMigrationDefinitions();
+
+  const regRow = await dbMgr.queryOne<{ reg: string | null }>(
+    "SELECT to_regclass('public.schema_migrations') AS reg"
+  );
+  if (!regRow?.reg) {
+    if (process.env.SKIP_AUTO_MIGRATE === 'true') {
+      return {
+        environment: plan.env,
+        applied: [],
+        pending: defs.map((d) => ({ version: d.version, name: d.name, checksum: d.checksum })),
+        checksumMismatches: [],
+      };
+    }
+    await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+  }
+
   const applied = await dbMgr.query<AppliedMigrationRecord>(
     'SELECT version, name, checksum, environment, applied_at_ms, execution_ms FROM schema_migrations ORDER BY version ASC'
   );
@@ -160,7 +174,17 @@ export async function runPgMigrations(
       await dbMgr.query('SELECT pg_advisory_xact_lock(707458901)');
     }
 
-    await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+    // Read-only schema check first so least-privilege runtime roles (no CREATE on schema public)
+    // never execute DDL when SKIP_AUTO_MIGRATE=true.
+    const regRow = await dbMgr.queryOne<{ reg: string | null }>(
+      "SELECT to_regclass('public.schema_migrations') AS reg"
+    );
+    if (!regRow?.reg) {
+      if (skipAutoMigrate) {
+        throw new PendingProductionMigrationError(defs.map((d) => d.version));
+      }
+      await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+    }
 
     const existingRows = await dbMgr.query<AppliedMigrationRecord>(
       'SELECT version, name, checksum, environment, applied_at_ms, execution_ms FROM schema_migrations ORDER BY version ASC'
@@ -209,33 +233,40 @@ export async function runPgMigrations(
       );
     }
 
-    await dbMgr.execute(
-      `INSERT INTO db_environment_metadata (id, environment, expected_database)
-       VALUES (1, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
-      [plan.env, plan.profile.databaseName]
-    );
+    if (!skipAutoMigrate) {
+      await dbMgr.execute(
+        `INSERT INTO db_environment_metadata (id, environment, expected_database)
+         VALUES (1, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
+        [plan.env, plan.profile.databaseName]
+      );
 
-    // 5. Sync least-privilege operational grants for environment-scoped bot role (when provisioned in PG)
-    if (plan.driver === 'pg') {
-      const envTag = plan.env === 'production' ? 'prod' : plan.env === 'development' ? 'dev' : 'testnet';
-      const botRole = `ss_${envTag}_bot`;
-      await dbMgr.execScript(`
-        DO $$
-        BEGIN
-          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${botRole}') THEN
-            GRANT SELECT, INSERT, UPDATE ON
-              bot_jobs, worker_heartbeats, outbox_events,
-              volume_bots, volume_bot_orders, volume_bot_trades, volume_bot_logs,
-              volume_bot_sim_events, mm_bots, cryptographic_audit_logs
-            TO ${botRole};
-            REVOKE ALL ON
-              users, user_sessions, api_keys, kyc_applications, schema_migrations, db_backup_history
-            FROM ${botRole};
-          END IF;
-        END
-        $$;
-      `);
+      // 5. Sync least-privilege operational grants for environment-scoped roles (only in migrator mode)
+      if (plan.driver === 'pg') {
+        const envTag = plan.env === 'production' ? 'prod' : plan.env === 'development' ? 'dev' : 'testnet';
+        const appRole = `ss_${envTag}_app`;
+        const botRole = `ss_${envTag}_bot`;
+        await dbMgr.execScript(`
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${appRole}') THEN
+              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${appRole};
+              GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO ${appRole};
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${botRole}') THEN
+              GRANT SELECT, INSERT, UPDATE ON
+                bot_jobs, worker_heartbeats, outbox_events,
+                volume_bots, volume_bot_orders, volume_bot_trades, volume_bot_logs,
+                volume_bot_sim_events, mm_bots, cryptographic_audit_logs
+              TO ${botRole};
+              REVOKE ALL ON
+                users, user_sessions, api_keys, kyc_applications, schema_migrations, db_backup_history
+              FROM ${botRole};
+            END IF;
+          END
+          $$;
+        `);
+      }
     }
   });
 
