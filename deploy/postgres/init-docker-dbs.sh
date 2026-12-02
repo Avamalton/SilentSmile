@@ -1,17 +1,23 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 # Executed automatically on fresh container initialization by PostgreSQL /docker-entrypoint-initdb.d/
 # Requires explicit role passwords injected via environment variables (no hardcoded production passwords).
 
 SQL_FILE="/opt/silentsmile/init-environments.sql"
 if [ ! -f "$SQL_FILE" ]; then
-  SQL_FILE="$(cd "$(dirname "$0")" && pwd)/init-environments.sql"
+  SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+  SQL_FILE="${SCRIPT_DIR}/init-environments.sql"
+fi
+
+if [ ! -f "$SQL_FILE" ]; then
+  echo "ERROR: PostgreSQL provisioning SQL not found at $SQL_FILE" >&2
+  exit 1
 fi
 
 require_secret() {
-  local var_name="$1"
-  local val="${!var_name:-}"
+  var_name="$1"
+  eval "val=\${$var_name:-}"
   if [ -z "$val" ]; then
     echo "ERROR: Required PostgreSQL role secret $var_name is not set." >&2
     exit 1
@@ -25,7 +31,7 @@ for v in \
   require_secret "$v"
 done
 
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER:-postgres}" --dbname postgres \
   -v prod_migrator_pw="$PG_PROD_MIGRATOR_PASSWORD" \
   -v prod_app_pw="$PG_PROD_APP_PASSWORD" \
   -v prod_bot_pw="$PG_PROD_BOT_PASSWORD" \

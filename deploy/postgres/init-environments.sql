@@ -24,25 +24,40 @@
 
 -- ============================================================================
 -- 1. Create Environment-Scoped Roles (NO SUPERUSER, NO CREATEDB, NO CREATEROLE)
+--    Set session custom GUCs outside DO $$ because psql never interpolates
+--    :'var' inside dollar-quoted ($$) blocks.
 -- ============================================================================
+SET ss.prod_migrator_pw    = :'prod_migrator_pw';
+SET ss.prod_app_pw         = :'prod_app_pw';
+SET ss.prod_bot_pw         = :'prod_bot_pw';
+SET ss.prod_ro_pw          = :'prod_ro_pw';
+SET ss.dev_migrator_pw     = :'dev_migrator_pw';
+SET ss.dev_app_pw          = :'dev_app_pw';
+SET ss.dev_bot_pw          = :'dev_bot_pw';
+SET ss.dev_ro_pw           = :'dev_ro_pw';
+SET ss.testnet_migrator_pw = :'testnet_migrator_pw';
+SET ss.testnet_app_pw      = :'testnet_app_pw';
+SET ss.testnet_bot_pw      = :'testnet_bot_pw';
+SET ss.testnet_ro_pw       = :'testnet_ro_pw';
+
 DO $$
 DECLARE
   r RECORD;
 BEGIN
   FOR r IN
     SELECT * FROM (VALUES
-      ('ss_prod_migrator',     :'prod_migrator_pw'),
-      ('ss_prod_app',          :'prod_app_pw'),
-      ('ss_prod_bot',          :'prod_bot_pw'),
-      ('ss_prod_readonly',     :'prod_ro_pw'),
-      ('ss_dev_migrator',      :'dev_migrator_pw'),
-      ('ss_dev_app',           :'dev_app_pw'),
-      ('ss_dev_bot',           :'dev_bot_pw'),
-      ('ss_dev_readonly',      :'dev_ro_pw'),
-      ('ss_testnet_migrator',  :'testnet_migrator_pw'),
-      ('ss_testnet_app',       :'testnet_app_pw'),
-      ('ss_testnet_bot',       :'testnet_bot_pw'),
-      ('ss_testnet_readonly',  :'testnet_ro_pw')
+      ('ss_prod_migrator',     current_setting('ss.prod_migrator_pw', true)),
+      ('ss_prod_app',          current_setting('ss.prod_app_pw', true)),
+      ('ss_prod_bot',          current_setting('ss.prod_bot_pw', true)),
+      ('ss_prod_readonly',     current_setting('ss.prod_ro_pw', true)),
+      ('ss_dev_migrator',      current_setting('ss.dev_migrator_pw', true)),
+      ('ss_dev_app',           current_setting('ss.dev_app_pw', true)),
+      ('ss_dev_bot',           current_setting('ss.dev_bot_pw', true)),
+      ('ss_dev_readonly',      current_setting('ss.dev_ro_pw', true)),
+      ('ss_testnet_migrator',  current_setting('ss.testnet_migrator_pw', true)),
+      ('ss_testnet_app',       current_setting('ss.testnet_app_pw', true)),
+      ('ss_testnet_bot',       current_setting('ss.testnet_bot_pw', true)),
+      ('ss_testnet_readonly',  current_setting('ss.testnet_ro_pw', true))
     ) AS t(role_name, role_pw)
   LOOP
     IF r.role_pw IS NULL OR length(trim(r.role_pw)) < 12 THEN
@@ -63,6 +78,19 @@ BEGIN
   END LOOP;
 END
 $$;
+
+RESET ss.prod_migrator_pw;
+RESET ss.prod_app_pw;
+RESET ss.prod_bot_pw;
+RESET ss.prod_ro_pw;
+RESET ss.dev_migrator_pw;
+RESET ss.dev_app_pw;
+RESET ss.dev_bot_pw;
+RESET ss.dev_ro_pw;
+RESET ss.testnet_migrator_pw;
+RESET ss.testnet_app_pw;
+RESET ss.testnet_bot_pw;
+RESET ss.testnet_ro_pw;
 
 -- ============================================================================
 -- 2. Create Separate Databases Owned by Each Environment's Migrator Role

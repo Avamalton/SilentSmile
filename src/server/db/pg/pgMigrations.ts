@@ -215,6 +215,28 @@ export async function runPgMigrations(
        ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
       [plan.env, plan.profile.databaseName]
     );
+
+    // 5. Sync least-privilege operational grants for environment-scoped bot role (when provisioned in PG)
+    if (plan.driver === 'pg') {
+      const envTag = plan.env === 'production' ? 'prod' : plan.env === 'development' ? 'dev' : 'testnet';
+      const botRole = `ss_${envTag}_bot`;
+      await dbMgr.execScript(`
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${botRole}') THEN
+            GRANT SELECT, INSERT, UPDATE ON
+              bot_jobs, worker_heartbeats, outbox_events,
+              volume_bots, volume_bot_orders, volume_bot_trades, volume_bot_logs,
+              volume_bot_sim_events, mm_bots, cryptographic_audit_logs
+            TO ${botRole};
+            REVOKE ALL ON
+              users, user_sessions, api_keys, kyc_applications, schema_migrations, db_backup_history
+            FROM ${botRole};
+          END IF;
+        END
+        $$;
+      `);
+    }
   });
 
   return { appliedVersions, environment: plan.env };

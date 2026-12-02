@@ -11,10 +11,17 @@
 
 ```bash
 cp .env.example .env
-# Edit .env dan isi JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, INTERNAL_SERVICE_SECRET, POSTGRES_PASSWORD
+# Edit .env dan isi semua secret (JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, INTERNAL_SERVICE_SECRET, POSTGRES_PASSWORD, PG_*_PASSWORD)
+# Pastikan semua PG_*_PASSWORD minimal 12 karakter (atau generate acak dengan openssl rand -hex 16)
 docker compose -f docker-compose.ecs.yml up -d --build
 docker compose -f docker-compose.ecs.yml ps
 ```
+
+> **Jika `silentsmile-postgres` gagal start pada percobaan pertama (misal karena volume PG sempat terinisialisasi saat `.env` belum lengkap):** reset volume Postgres lalu nyalakan ulang:
+> ```bash
+> docker compose -f docker-compose.ecs.yml down -v
+> docker compose -f docker-compose.ecs.yml up -d --build
+> ```
 
 Atau menjalankan per-proses langsung dengan Node/PM2:
 - `npm run start:api` (`SERVICE_ROLE=exchange-api`, port `3000`)
@@ -102,7 +109,7 @@ sudo chown -R $USER:$USER /var/www/silentsmile
 cd /var/www/silentsmile
 
 git clone <URL_REPOSITORY_ANDA> .
-npm ci
+npm install --legacy-peer-deps
 ```
 
 Buat file `.env` dari `.env.example` dan isi secret JWT yang kuat:
@@ -267,7 +274,7 @@ Setiap kali menarik update kode baru dari Git:
 ```bash
 cd /var/www/silentsmile
 git pull
-npm ci
+npm install --legacy-peer-deps
 npm run build
 pm2 restart silentsmile-ncue
 ```

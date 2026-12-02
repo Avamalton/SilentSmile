@@ -38,8 +38,8 @@ services:
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
-      DATABASE_URL: ${DATABASE_URL}
-      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:-}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://ss_prod_app:${PG_PROD_APP_PASSWORD}@postgres:5432/silent_smile_production}
+      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:-postgresql://ss_prod_bot:${PG_PROD_BOT_PASSWORD}@postgres:5432/silent_smile_production}
       SKIP_AUTO_MIGRATE: ${SKIP_AUTO_MIGRATE:-true}
       PG_SSL_MODE: ${PG_SSL_MODE:-disable}
       PG_CRITICAL_POOL_MAX: ${PG_CRITICAL_POOL_MAX:-20}
@@ -55,6 +55,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
       trading-engine:
         condition: service_healthy
       market-data-worker:
@@ -89,8 +91,8 @@ services:
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
-      DATABASE_URL: ${DATABASE_URL}
-      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:-}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://ss_prod_app:${PG_PROD_APP_PASSWORD}@postgres:5432/silent_smile_production}
+      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:-postgresql://ss_prod_bot:${PG_PROD_BOT_PASSWORD}@postgres:5432/silent_smile_production}
       SKIP_AUTO_MIGRATE: ${SKIP_AUTO_MIGRATE:-true}
       PG_SSL_MODE: ${PG_SSL_MODE:-disable}
       PG_CRITICAL_POOL_MAX: ${PG_CRITICAL_POOL_MAX:-20}
@@ -109,6 +111,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     expose:
@@ -254,6 +258,28 @@ services:
           cpus: "0.25"
           memory: 320M
 
+  db-migrate:
+    build: .
+    container_name: silentsmile-db-migrate
+    restart: "no"
+    command: ["node", "db-cli-dist.mjs", "migrate"]
+    environment:
+      SILENT_SMILE_ENV: ${SILENT_SMILE_ENV:-production}
+      NODE_ENV: production
+      DATABASE_URL: ${MIGRATOR_DATABASE_URL:-postgresql://ss_prod_migrator:${PG_PROD_MIGRATOR_PASSWORD}@postgres:5432/silent_smile_production}
+      PG_SSL_MODE: ${PG_SSL_MODE:-disable}
+      SKIP_AUTO_MIGRATE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+
   postgres:
     image: postgres:16-alpine
     container_name: silentsmile-postgres
@@ -299,10 +325,11 @@ services:
       - ./deploy/postgres/init-docker-dbs.sh:/docker-entrypoint-initdb.d/10-init-environments.sh:ro
       - ./deploy/postgres/init-environments.sql:/opt/silentsmile/init-environments.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d postgres"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 20s
     networks:
       - silentsmile_internal
     deploy:
