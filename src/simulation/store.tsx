@@ -54,7 +54,7 @@ import {
   FxRateConfig,
 } from './mmConsoleTypes';
 import { MMPriceFeedAggregatorService } from './mmPriceFeedService';
-import { buildQuantBotLadder } from './quantLadder';
+import { buildQuantBotLadder, resolveReferencePriceFromAggregate } from './quantLadder';
 
 export interface ProviderWsHealth {
   provider: 'binance' | 'bybit';
@@ -64,6 +64,7 @@ export interface ProviderWsHealth {
   latencyMs?: number;
   lastError?: string | null;
   fallbackActive?: boolean;
+  endpoint?: string;
 }
 
 export interface WorkerFeedHealthState {
@@ -80,6 +81,18 @@ export const createUniqueId = (prefix: string = 'id'): string => {
   globalIdCounter = (globalIdCounter + 1) % 10000000;
   return `${prefix}_${Date.now()}_${globalIdCounter}_${Math.random().toString(36).slice(2, 7)}`;
 };
+
+function buildMmApiHeaders(withJson: boolean = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (withJson) headers['Content-Type'] = 'application/json';
+  if (typeof window !== 'undefined') {
+    try {
+      const token = sessionStorage.getItem('ss_vbot_access_token');
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+    } catch {}
+  }
+  return headers;
+}
 
 function syncPairToBackend(pair: MarketPair): void {
   if (typeof window === 'undefined') return;
@@ -803,22 +816,6 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const migrated = localStorage.getItem('silentsmile_mm_console_v2_anchor_migrated');
-          if (!migrated) {
-            localStorage.setItem('silentsmile_mm_console_v2_anchor_migrated', '1');
-            return parsed.map((b: MMConsoleBot) =>
-              (b.id === 'bot_dna_follower_01' || b.id === 'bot_btc_depth_01') &&
-              b.version === 1 &&
-              b.mapping?.referenceAnchorPrice === 92450
-                ? {
-                    ...b,
-                    status: 'PAUSED' as const,
-                    activeOpenOrdersCount: 0,
-                    mapping: { ...b.mapping, referenceAnchorPrice: 59800 },
-                  }
-                : b
-            );
-          }
           return parsed;
         }
       }
@@ -991,13 +988,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     ];
   });
 
-  const [aggregatedRefPrices, setAggregatedRefPrices] = useState<Record<string, AggregatedReferencePrice>>(() => {
-    MMPriceFeedAggregatorService.initializeDefaultFeeds();
-    const syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'USDTIDR'];
-    const init: Record<string, AggregatedReferencePrice> = {};
-    for (const s of syms) init[s] = MMPriceFeedAggregatorService.getAggregatedPrice(s);
-    return init;
-  });
+  const [aggregatedRefPrices, setAggregatedRefPrices] = useState<Record<string, AggregatedReferencePrice>>({});
 
   const [fxRateConfig, setFxRateConfig] = useState<FxRateConfig>(() => MMPriceFeedAggregatorService.getFxRate());
 
@@ -1468,6 +1459,75 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     [buildFallbackFullMMConfig, buildFallbackPairMMBot]
   );
 
+  // Helper: Resolve real-time WebSocket IDR mark price for exchange-pegged pairs
+  const computeLiveMarkPrice = useCallback(
+    (
+      pair: MarketPair,
+      feedsMap: Record<string, AggregatedReferencePrice>,
+      fxCfg: FxRateConfig,
+      consoleBots: MMConsoleBot[]
+    ): number | null => {
+      const fx = fxCfg?.usdtIdrRate > 0 ? fxCfg.usdtIdrRate : 0;
+      if (pair.id === 'USDT/IDR') {
+        const usdtAgg = feedsMap['USDTIDR'];
+        if (usdtAgg && usdtAgg.status !== 'INVALID' && usdtAgg.status !== 'STALE' && usdtAgg.finalPrice > 0) {
+          return Math.round(usdtAgg.finalPrice);
+        }
+        return fx > 0 ? Math.round(fx) : null;
+      }
+
+      const peggedSymbolMap: Record<string, string> = {
+        'BTC/IDR': 'BTCUSDT',
+        'ETH/IDR': 'ETHUSDT',
+        'SOL/IDR': 'SOLUSDT',
+      };
+      const refSym = peggedSymbolMap[pair.id];
+      if (!refSym || fx <= 0) return null;
+
+      const activeBot = consoleBots.find(
+        (b) => b.status === 'RUNNING' && !b.dryRun && !b.riskProfile?.killSwitchActive && b.targetMarketSymbol === pair.id
+      );
+      const provider = activeBot?.mapping?.referenceProvider || 'aggregated';
+      const refPx = resolveReferencePriceFromAggregate(feedsMap[refSym], provider);
+      if (refPx <= 0) return null;
+
+      const factor = Math.pow(10, Math.max(0, pair.priceDecimals));
+      return Math.round(refPx * fx * factor) / factor;
+    },
+    []
+  );
+
+  // Sync market pair prices to live Binance/Bybit WS + CoinGecko FX feeds when drifted > 0.05%
+  const syncMarketsToLiveFeeds = useCallback(
+    (feedsMap: Record<string, AggregatedReferencePrice>, fxCfg: FxRateConfig) => {
+      const consoleBots = mmConsoleBotsRef.current;
+      setMarkets((prevMarkets) => {
+        let changed = false;
+        const nextMarkets = prevMarkets.map((m) => {
+          const liveMark = computeLiveMarkPrice(m, feedsMap, fxCfg, consoleBots);
+          if (!liveMark || liveMark <= 0 || m.lastPrice <= 0) return m;
+          const driftFrac = Math.abs(liveMark - m.lastPrice) / m.lastPrice;
+          if (driftFrac < 0.0005) return m;
+          changed = true;
+          return {
+            ...m,
+            lastPrice: liveMark,
+            high24h: Math.max(m.high24h, liveMark),
+            low24h: m.low24h > 0 ? Math.min(m.low24h, liveMark) : liveMark,
+          };
+        });
+        if (changed) {
+          stateRef.current.markets = nextMarkets;
+          const active = nextMarkets.find((m) => m.id === stateRef.current.activePair.id);
+          if (active) stateRef.current.activePair = active;
+          return nextMarkets;
+        }
+        return prevMarkets;
+      });
+    },
+    [computeLiveMarkPrice]
+  );
+
   // 7a. Institutional MM Quoting Loop (1 Bot per 1 Pair)
   useEffect(() => {
     if (settings.engineSpeed === 'paused') return;
@@ -1490,22 +1550,50 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         const isPairBotEnabled = pairBotCfg.enabled && fullCfg.enabled && !fullCfg.emergency_stop && pair.isActive;
         if (!isPairBotEnabled) return;
 
+        const liveWsMark = computeLiveMarkPrice(
+          pair,
+          current.aggregatedRefPrices,
+          current.fxRateConfig,
+          mmConsoleBotsRef.current
+        );
+        const targetMid = liveWsMark && liveWsMark > 0 ? liveWsMark : pair.lastPrice;
+
+        // If static boundary limits sit outside or clamp the live WS mark price, dynamically center bounds around live WS mark
+        const tick = Math.max(1, pairBotCfg.tickSize || 25);
+        const halfSpreadPrice = Math.max(tick, Math.round((targetMid * ((pairBotCfg.targetSpreadBps || 20) / 10000)) / 2));
+        const hasStaleBounds =
+          Boolean(liveWsMark && liveWsMark > 0) &&
+          ((pairBotCfg.buy_max_price_limit && pairBotCfg.buy_max_price_limit >= targetMid) ||
+            (pairBotCfg.sell_min_price_limit && pairBotCfg.sell_min_price_limit <= targetMid) ||
+            (pairBotCfg.buy_max_price_limit && pairBotCfg.buy_max_price_limit < targetMid * 0.92) ||
+            (pairBotCfg.sell_min_price_limit && pairBotCfg.sell_min_price_limit > targetMid * 1.08));
+
+        const effectiveBotCfg: PairMMBotConfig = hasStaleBounds
+          ? {
+              ...pairBotCfg,
+              buy_min_price_limit: Math.max(tick, Math.floor(targetMid * 0.7)),
+              buy_max_price_limit: Math.max(tick, Math.floor(targetMid - halfSpreadPrice)),
+              sell_min_price_limit: Math.ceil(targetMid + halfSpreadPrice),
+              sell_max_price_limit: Math.ceil(targetMid * 1.3),
+            }
+          : pairBotCfg;
+
         const nowTime = Date.now();
         const unexpiredResting = current.restingOrders.filter((o) => !o.expiresAt || o.expiresAt > nowTime);
         const mmOnlyOrders = unexpiredResting.filter(
           (o) => o.pair === pair.id && o.isMM && !o.isWall && !o.userId.startsWith('bot_console_')
         );
 
-        const targetLevels = Math.min(60, Math.max(4, pairBotCfg.levelsPerSide || 10));
+        const targetLevels = Math.min(60, Math.max(4, effectiveBotCfg.levelsPerSide || 10));
         const mmBook = aggregateOrderBook(mmOnlyOrders, pair.id, currentUser.id, 60);
         const topBid = mmBook.bids[0]?.price || 0;
         const topAsk = mmBook.asks[mmBook.asks.length - 1]?.price || 0;
         const midDriftPct =
-          topBid > 0 && topAsk > 0 && topAsk > topBid
-            ? Math.abs(((topBid + topAsk) / 2 - pair.lastPrice) / pair.lastPrice) * 100
+          topBid > 0 && topAsk > 0 && topAsk > topBid && targetMid > 0
+            ? Math.abs(((topBid + topAsk) / 2 - targetMid) / targetMid) * 100
             : 100;
 
-        // Replenish ONLY if MM depth is depleted OR MM mid drifted > 0.35% away from mark price
+        // Replenish ONLY if MM depth is depleted OR MM mid drifted > 0.35% away from live WS mark price
         const minHealthyLevels = Math.max(4, Math.floor(targetLevels * 0.6));
         if (mmBook.bids.length < minHealthyLevels || mmBook.asks.length < minHealthyLevels || midDriftPct > 0.35) {
           const nonMMResting = unexpiredResting.filter(
@@ -1519,7 +1607,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
             .reduce((m, o) => Math.min(m, o.price), Infinity);
 
           const pairWalls = unexpiredResting.filter((o) => o.pair === pair.id && o.isWall);
-          const freshOrders = buildMMOrders(pair, pair.lastPrice, pairBotCfg, pairWalls).filter((o) => {
+          const freshOrders = buildMMOrders(pair, targetMid, effectiveBotCfg, pairWalls).filter((o) => {
             if (o.side === 'buy' && lowestNonMMAsk < Infinity && o.price >= lowestNonMMAsk) return false;
             if (o.side === 'sell' && highestNonMMBid > 0 && o.price <= highestNonMMBid) return false;
             return true;
@@ -1542,7 +1630,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     }, 3500);
 
     return () => clearInterval(timer);
-  }, [settings.engineSpeed, currentUser.id, buildFallbackPairMMBot, buildFallbackFullMMConfig]);
+  }, [settings.engineSpeed, currentUser.id, buildFallbackPairMMBot, buildFallbackFullMMConfig, computeLiveMarkPrice]);
 
   // 7a-2. Live WebSocket (/ws) + /api/mm/feeds/live Stream for Quant MM Console
   useEffect(() => {
@@ -1552,37 +1640,43 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
 
     const applyBackendFeedSnapshot = (data: any) => {
       if (!data) return;
-      if (Array.isArray(data.aggregatedPrices)) {
-        setAggregatedRefPrices((prev) => {
-          const next = { ...prev };
-          for (const item of data.aggregatedPrices as AggregatedReferencePrice[]) {
-            if (item && item.symbol) {
-              next[item.symbol] = item;
-              MMPriceFeedAggregatorService.ingestTicker({
-                provider: item.primaryProvider === 'bybit' ? 'bybit' : 'binance',
-                symbol: item.symbol,
-                lastPrice: item.finalPrice,
-                bidPrice: item.bidPrice,
-                askPrice: item.askPrice,
-                volume24h: 1200000000,
-                timestamp: item.lastUpdated || Date.now(),
-                latencyMs: 30,
-              });
-            }
-          }
-          return next;
-        });
-      }
+
+      let nextFx = stateRef.current.fxRateConfig;
       if (data.feedHealth) {
         if (data.feedHealth.fxRate) {
-          setFxRateConfig(data.feedHealth.fxRate);
-          MMPriceFeedAggregatorService.syncFxRate(data.feedHealth.fxRate);
+          nextFx = data.feedHealth.fxRate;
+          stateRef.current.fxRateConfig = nextFx;
+          setFxRateConfig(nextFx);
+          MMPriceFeedAggregatorService.syncFxRate(nextFx);
         }
         setWorkerFeedHealth((prev) => ({
           ...prev,
           binance: data.feedHealth.binance || prev.binance,
           bybit: data.feedHealth.bybit || prev.bybit,
         }));
+      }
+
+      if (Array.isArray(data.aggregatedPrices) || Array.isArray(data.clearedSymbols)) {
+        const nextMap: Record<string, AggregatedReferencePrice> = { ...stateRef.current.aggregatedRefPrices };
+        if (Array.isArray(data.clearedSymbols)) {
+          for (const sym of data.clearedSymbols as string[]) {
+            if (sym) {
+              delete nextMap[sym];
+              MMPriceFeedAggregatorService.removeSymbol(sym);
+            }
+          }
+        }
+        if (Array.isArray(data.aggregatedPrices)) {
+          for (const item of data.aggregatedPrices as AggregatedReferencePrice[]) {
+            if (item && item.symbol) {
+              nextMap[item.symbol] = item;
+              MMPriceFeedAggregatorService.ingestAggregatedSnapshot(item);
+            }
+          }
+        }
+        stateRef.current.aggregatedRefPrices = nextMap;
+        setAggregatedRefPrices(nextMap);
+        syncMarketsToLiveFeeds(nextMap, nextFx);
       }
     };
 
@@ -1618,24 +1712,15 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
           try {
             const msg = JSON.parse(evt.data);
             if (msg.topic === 'mm:feeds' && msg.data) {
-              const { price, feedHealth } = msg.data;
-              if (price && price.symbol) {
-                setAggregatedRefPrices((prev) => ({ ...prev, [price.symbol]: price }));
-                MMPriceFeedAggregatorService.ingestTicker({
-                  provider: price.primaryProvider === 'bybit' ? 'bybit' : 'binance',
-                  symbol: price.symbol,
-                  lastPrice: price.finalPrice,
-                  bidPrice: price.bidPrice,
-                  askPrice: price.askPrice,
-                  volume24h: 1200000000,
-                  timestamp: price.lastUpdated || Date.now(),
-                  latencyMs: 28,
-                });
-              }
+              const { price, clearedSymbols, feedHealth } = msg.data;
+              let nextFx = stateRef.current.fxRateConfig;
+
               if (feedHealth) {
                 if (feedHealth.fxRate) {
-                  setFxRateConfig(feedHealth.fxRate);
-                  MMPriceFeedAggregatorService.syncFxRate(feedHealth.fxRate);
+                  nextFx = feedHealth.fxRate;
+                  stateRef.current.fxRateConfig = nextFx;
+                  setFxRateConfig(nextFx);
+                  MMPriceFeedAggregatorService.syncFxRate(nextFx);
                 }
                 setWorkerFeedHealth((prev) => ({
                   ...prev,
@@ -1643,6 +1728,25 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
                   binance: feedHealth.binance || prev.binance,
                   bybit: feedHealth.bybit || prev.bybit,
                 }));
+              }
+
+              if ((price && price.symbol) || (Array.isArray(clearedSymbols) && clearedSymbols.length > 0)) {
+                const nextMap: Record<string, AggregatedReferencePrice> = { ...stateRef.current.aggregatedRefPrices };
+                if (Array.isArray(clearedSymbols)) {
+                  for (const sym of clearedSymbols as string[]) {
+                    if (sym) {
+                      delete nextMap[sym];
+                      MMPriceFeedAggregatorService.removeSymbol(sym);
+                    }
+                  }
+                }
+                if (price && price.symbol) {
+                  nextMap[price.symbol] = price;
+                  MMPriceFeedAggregatorService.ingestAggregatedSnapshot(price);
+                }
+                stateRef.current.aggregatedRefPrices = nextMap;
+                setAggregatedRefPrices(nextMap);
+                syncMarketsToLiveFeeds(nextMap, nextFx);
               }
             }
           } catch {}
@@ -1688,7 +1792,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         } catch {}
       }
     };
-  }, []);
+  }, [syncMarketsToLiveFeeds]);
 
   // Helper: Execute a single quoting tick for one Quant MM Console bot into the real CLOB simulation
   const executeQuantBotTick = useCallback((bot: MMConsoleBot): { success: boolean; ordersPlaced: number; message: string } => {
@@ -1703,14 +1807,39 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     }
 
     const refSym = bot.mapping?.referenceMarketSymbol || 'BTCUSDT';
+    const refProvider = bot.mapping?.referenceProvider || 'aggregated';
     const refAgg =
       current.aggregatedRefPrices?.[refSym] || MMPriceFeedAggregatorService.getAggregatedPrice(refSym);
     const currentFx =
-      current.fxRateConfig?.usdtIdrRate || MMPriceFeedAggregatorService.getFxRate().usdtIdrRate || 18200;
+      current.fxRateConfig?.usdtIdrRate || MMPriceFeedAggregatorService.getFxRate().usdtIdrRate || 16250;
+    const liveRefPrice = resolveReferencePriceFromAggregate(refAgg, refProvider);
+    const mappingModeStr = bot.mapping?.mappingMode as string | undefined;
     const refCurrent =
-      refAgg && refAgg.finalPrice > 0
-        ? refAgg.finalPrice
-        : bot.mapping?.referenceAnchorPrice || 72450;
+      liveRefPrice > 0
+        ? liveRefPrice
+        : bot.mapping?.referenceAnchorPrice > 0 &&
+          mappingModeStr !== 'FX_CONVERTED_REFERENCE' &&
+          mappingModeStr !== 'DIRECT_EQUIVALENT' &&
+          mappingModeStr !== 'DIRECT_PRICE'
+        ? bot.mapping.referenceAnchorPrice
+        : 0;
+
+    if (refCurrent <= 0) {
+      const waitMsg = `Waiting for live ${refProvider} WS feed (${refSym})`;
+      const nowWait = Date.now();
+      setMmConsoleBots((prev) =>
+        prev.map((b) =>
+          b.id === bot.id
+            ? {
+                ...b,
+                errorMessage: waitMsg,
+                updatedAt: nowWait,
+              }
+            : b
+        )
+      );
+      return { success: false, ordersPlaced: 0, message: waitMsg };
+    }
 
     const ladder = buildQuantBotLadder({
       bot,
@@ -1831,8 +1960,8 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       success: generatedOrders.length > 0 || bot.dryRun,
       ordersPlaced: generatedOrders.length,
       message: ladder.warning
-        ? `Deployed ${generatedOrders.length} orders on ${pair.id} (Mid: ${Math.round(ladder.targetCalculatedMid)}) — ${ladder.warning}`
-        : `Deployed ${generatedOrders.length} orders on ${pair.id} (${safeBids.length} Bid / ${safeAsks.length} Ask @ Mid ${Math.round(ladder.targetCalculatedMid)})`,
+        ? `Deployed ${generatedOrders.length} orders on ${pair.id} (${refProvider}:${refSym}=$${refCurrent} -> Mid: ${Math.round(ladder.targetCalculatedMid)}) — ${ladder.warning}`
+        : `Deployed ${generatedOrders.length} orders on ${pair.id} (${safeBids.length} Bid / ${safeAsks.length} Ask @ ${refProvider} Mid ${Math.round(ladder.targetCalculatedMid)})`,
     };
   }, []);
 
@@ -4211,7 +4340,8 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     setMmConsoleBots((prev) => [bot, ...prev]);
     fetch('/api/mm/bots', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildMmApiHeaders(true),
       body: JSON.stringify(bot),
     }).catch(() => {});
   }, []);
@@ -4222,7 +4352,8 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     );
     fetch(`/api/mm/bots/${botId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildMmApiHeaders(true),
       body: JSON.stringify(updates),
     }).catch(() => {});
   }, []);
@@ -4231,7 +4362,11 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     const botOwnerId = `bot_console_${botId}`;
     setRestingOrders((prev) => prev.filter((o) => o.userId !== botOwnerId));
     setMmConsoleBots((prev) => prev.filter((b) => b.id !== botId));
-    fetch(`/api/mm/bots/${botId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/mm/bots/${botId}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildMmApiHeaders(false),
+    }).catch(() => {});
   }, []);
 
   const toggleMMConsoleBotStatus = useCallback(
@@ -4265,7 +4400,8 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
 
       fetch(`/api/mm/bots/${botId}/lifecycle`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: buildMmApiHeaders(true),
         body: JSON.stringify({ action }),
       }).catch(() => {});
     },
@@ -4296,7 +4432,8 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     setMmConsoleBots((prev) => [newBot, ...prev]);
     fetch('/api/mm/bots', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildMmApiHeaders(true),
       body: JSON.stringify(newBot),
     }).catch(() => {});
     return newBot;
@@ -4314,7 +4451,11 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         updatedAt: Date.now(),
       }))
     );
-    fetch('/api/mm/bots/emergency-stop', { method: 'POST' }).catch(() => {});
+    fetch('/api/mm/bots/emergency-stop', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildMmApiHeaders(false),
+    }).catch(() => {});
   }, []);
 
   const runMMConsoleBotTick = useCallback(

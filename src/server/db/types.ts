@@ -77,6 +77,7 @@ export interface VolumeBotConfig {
 
   // E. Price Protection
   referencePriceSource: VolumeBotReferenceSource;
+  referenceProvider?: 'aggregated' | 'binance' | 'bybit';
   minPriceCollar: string;           // Quote decimal string ("0" = unset)
   maxPriceCollar: string;           // Quote decimal string ("0" = unset)
   maxSlippageBps: number;           // e.g. 50 = 0.50%

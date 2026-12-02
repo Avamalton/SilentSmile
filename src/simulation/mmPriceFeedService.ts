@@ -5,11 +5,13 @@ import {
   CrossMarketMappingConfig,
   CryptographicAuditEvent,
 } from './mmConsoleTypes';
+import { resolveReferencePriceFromAggregate } from './quantLadder';
 
 export class MMPriceFeedAggregatorService {
-  // Static state caches
+  // Static state caches strictly populated from real WebSocket / CoinGecko feeds
   private static binancePrices: Map<string, ExternalTicker> = new Map();
   private static bybitPrices: Map<string, ExternalTicker> = new Map();
+  private static fallbackAggregates: Map<string, AggregatedReferencePrice> = new Map();
 
   // FX state cache
   private static currentFxRate: FxRateConfig = {
@@ -21,68 +23,95 @@ export class MMPriceFeedAggregatorService {
     isStale: false,
   };
 
-  // Seed default base reference prices
-  private static initialized: boolean = false;
-
   public static initializeDefaultFeeds() {
-    if (this.initialized) return;
-    this.initialized = true;
+    // Intentionally does not inject mock Binance/Bybit prices.
+    // All prices must come from real upstream WebSocket or CoinGecko feeds.
+  }
 
-    const now = Date.now();
-    const defaultData = [
-      { sym: 'BTCUSDT', binance: 72450.5, bybit: 72448.0 },
-      { sym: 'ETHUSDT', binance: 2010.25, bybit: 2010.0 },
-      { sym: 'SOLUSDT', binance: 85.8, bybit: 85.75 },
-      { sym: 'BNBUSDT', binance: 645.0, bybit: 644.8 },
-      { sym: 'DOGEUSDT', binance: 0.385, bybit: 0.3845 },
-      { sym: 'XRPUSDT', binance: 1.45, bybit: 1.448 },
-      { sym: 'ADAUSDT', binance: 0.88, bybit: 0.879 },
-      { sym: 'AVAXUSDT', binance: 38.5, bybit: 38.45 },
-      { sym: 'LINKUSDT', binance: 18.2, bybit: 18.18 },
-      { sym: 'USDTIDR', binance: 16250, bybit: 16250 },
-    ];
-
-    for (const item of defaultData) {
-      this.binancePrices.set(item.sym, {
-        provider: 'binance',
-        symbol: item.sym,
-        lastPrice: item.binance,
-        bidPrice: item.binance * 0.9998,
-        askPrice: item.binance * 1.0002,
-        volume24h: 1250000000,
-        timestamp: now,
-        latencyMs: 38,
-      });
-
-      this.bybitPrices.set(item.sym, {
-        provider: 'bybit',
-        symbol: item.sym,
-        lastPrice: item.bybit,
-        bidPrice: item.bybit * 0.9997,
-        askPrice: item.bybit * 1.0003,
-        volume24h: 890000000,
-        timestamp: now,
-        latencyMs: 45,
-      });
+  /**
+   * Updates feed ticker from real WebSocket or REST snapshot
+   */
+  public static ingestTicker(ticker: ExternalTicker) {
+    const cleanSym = ticker.symbol.toUpperCase().replace(/[-_/]/g, '');
+    const normalized = { ...ticker, symbol: cleanSym };
+    if (ticker.provider === 'binance') {
+      this.binancePrices.set(cleanSym, normalized);
+    } else if (ticker.provider === 'bybit') {
+      this.bybitPrices.set(cleanSym, normalized);
     }
   }
 
   /**
-   * Updates feed ticker from WebSocket or REST poll
+   * Ingests a full backend AggregatedReferencePrice snapshot preserving BOTH
+   * Binance (primary) and Bybit (secondary) real WebSocket prices.
    */
-  public static ingestTicker(ticker: ExternalTicker) {
-    if (ticker.provider === 'binance') {
-      this.binancePrices.set(ticker.symbol, ticker);
-    } else if (ticker.provider === 'bybit') {
-      this.bybitPrices.set(ticker.symbol, ticker);
+  public static ingestAggregatedSnapshot(agg: AggregatedReferencePrice) {
+    if (!agg || !agg.symbol) return;
+    const cleanSym = agg.symbol.toUpperCase().replace(/[-_/]/g, '');
+    const ts = agg.lastUpdated || Date.now();
+
+    if (agg.primaryProvider === 'binance' && agg.primaryPrice > 0) {
+      this.binancePrices.set(cleanSym, {
+        provider: 'binance',
+        symbol: cleanSym,
+        lastPrice: agg.primaryPrice,
+        bidPrice: agg.bidPrice || agg.primaryPrice,
+        askPrice: agg.askPrice || agg.primaryPrice,
+        volume24h: 0,
+        timestamp: ts,
+        latencyMs: 22,
+      });
+    } else if (agg.primaryProvider === 'bybit' && agg.primaryPrice > 0) {
+      this.bybitPrices.set(cleanSym, {
+        provider: 'bybit',
+        symbol: cleanSym,
+        lastPrice: agg.primaryPrice,
+        bidPrice: agg.bidPrice || agg.primaryPrice,
+        askPrice: agg.askPrice || agg.primaryPrice,
+        volume24h: 0,
+        timestamp: ts,
+        latencyMs: 28,
+      });
+    } else if (agg.primaryProvider === 'coingecko' || agg.primaryProvider === 'manual' || agg.primaryProvider === 'internal') {
+      this.fallbackAggregates.set(cleanSym, { ...agg, symbol: cleanSym });
     }
+
+    if (agg.secondaryProvider === 'bybit' && agg.secondaryPrice && agg.secondaryPrice > 0) {
+      this.bybitPrices.set(cleanSym, {
+        provider: 'bybit',
+        symbol: cleanSym,
+        lastPrice: agg.secondaryPrice,
+        bidPrice: agg.bidPrice || agg.secondaryPrice,
+        askPrice: agg.askPrice || agg.secondaryPrice,
+        volume24h: 0,
+        timestamp: ts,
+        latencyMs: 28,
+      });
+    } else if (agg.secondaryProvider === 'binance' && agg.secondaryPrice && agg.secondaryPrice > 0) {
+      this.binancePrices.set(cleanSym, {
+        provider: 'binance',
+        symbol: cleanSym,
+        lastPrice: agg.secondaryPrice,
+        bidPrice: agg.bidPrice || agg.secondaryPrice,
+        askPrice: agg.askPrice || agg.secondaryPrice,
+        volume24h: 0,
+        timestamp: ts,
+        latencyMs: 22,
+      });
+    }
+  }
+
+  public static removeSymbol(symbol: string) {
+    const cleanSym = symbol.toUpperCase().replace(/[-_/]/g, '');
+    this.binancePrices.delete(cleanSym);
+    this.bybitPrices.delete(cleanSym);
+    this.fallbackAggregates.delete(cleanSym);
   }
 
   /**
    * Retrieves aggregated reference price with outlier rejection, confidence scoring & freshness check
    */
   public static getAggregatedPrice(symbol: string): AggregatedReferencePrice {
-    this.initializeDefaultFeeds();
     const cleanSym = symbol.toUpperCase().replace(/[-_/]/g, '');
 
     const binance = this.binancePrices.get(cleanSym);
@@ -90,6 +119,8 @@ export class MMPriceFeedAggregatorService {
     const now = Date.now();
 
     if (!binance && !bybit) {
+      const fallback = this.fallbackAggregates.get(cleanSym);
+      if (fallback) return fallback;
       return {
         symbol: cleanSym,
         primaryPrice: 0,
@@ -101,7 +132,7 @@ export class MMPriceFeedAggregatorService {
         confidenceScore: 0,
         status: 'INVALID',
         lastUpdated: now,
-        rejectionReason: 'No provider feeds available for symbol',
+        rejectionReason: 'No live WebSocket feeds available for symbol',
         sourceCount: 0,
       };
     }
@@ -188,9 +219,11 @@ export class MMPriceFeedAggregatorService {
     }
 
     // Weighted average (Binance 60%, Bybit 40%)
-    const finalPrice = Math.round((p1 * 0.6 + p2 * 0.4) * 100) / 100;
-    const bidPrice = Math.round((binance!.bidPrice * 0.6 + bybit!.bidPrice * 0.4) * 100) / 100;
-    const askPrice = Math.round((binance!.askPrice * 0.6 + bybit!.askPrice * 0.4) * 100) / 100;
+    const rawFinal = p1 * 0.6 + p2 * 0.4;
+    const factor = rawFinal < 10 ? 10000 : 100;
+    const finalPrice = Math.round(rawFinal * factor) / factor;
+    const bidPrice = Math.round((binance!.bidPrice * 0.6 + bybit!.bidPrice * 0.4) * factor) / factor;
+    const askPrice = Math.round((binance!.askPrice * 0.6 + bybit!.askPrice * 0.4) * factor) / factor;
 
     return {
       symbol: cleanSym,
@@ -281,18 +314,18 @@ export class MMPriceFeedAggregatorService {
     }
 
     const refAgg = this.getAggregatedPrice(mapping.referenceMarketSymbol);
-    if (refAgg.status === 'INVALID' || refAgg.status === 'STALE' || refAgg.finalPrice <= 0) {
+    const currentRefPrice = resolveReferencePriceFromAggregate(refAgg, mapping.referenceProvider);
+    if (refAgg.status === 'INVALID' || refAgg.status === 'STALE' || currentRefPrice <= 0) {
       return {
         success: false,
         targetPrice: mapping.targetAnchorPrice,
-        rawReferencePrice: refAgg.finalPrice,
+        rawReferencePrice: currentRefPrice,
         referenceReturnPct: 0,
         appliedFxRate: 1,
-        error: `Reference price invalid or stale (${refAgg.status}: ${refAgg.rejectionReason || 'No fresh tick'})`,
+        error: `Reference price invalid or stale (${refAgg.status}: ${refAgg.rejectionReason || 'No fresh WS tick'})`,
       };
     }
 
-    const currentRefPrice = refAgg.finalPrice;
     const refAnchor = mapping.referenceAnchorPrice > 0 ? mapping.referenceAnchorPrice : currentRefPrice;
     const targetAnchor = mapping.targetAnchorPrice > 0 ? mapping.targetAnchorPrice : 10000;
 

@@ -8,7 +8,7 @@ import {
   CryptographicAuditEvent,
 } from '../../simulation/mmConsoleTypes';
 import { MMPriceFeedAggregatorService } from '../../simulation/mmPriceFeedService';
-import { buildQuantBotLadder } from '../../simulation/quantLadder';
+import { buildQuantBotLadder, resolveReferencePriceFromAggregate } from '../../simulation/quantLadder';
 import { formatIDR, formatCrypto, formatDateTime } from '../../utils/formatters';
 import { VolumeBotConsoleTab } from './VolumeBotConsoleTab';
 import {
@@ -151,9 +151,10 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
   const [wizName, setWizName] = useState<string>('BTC/IDR Dynamic Liquidity Bot');
   const [wizStrategy, setWizStrategy] = useState<'PRICE_FOLLOWER' | 'DEPTH_LIQUIDITY_LADDER'>('DEPTH_LIQUIDITY_LADDER');
   const [wizRefSymbol, setWizRefSymbol] = useState<string>('BTCUSDT');
-  const [wizMappingMode, setWizMappingMode] = useState<any>('PERCENTAGE_RETURN');
-  const [wizTargetAnchor, setWizTargetAnchor] = useState<number>(1500000000);
-  const [wizRefAnchor, setWizRefAnchor] = useState<number>(72450);
+  const [wizRefProvider, setWizRefProvider] = useState<'aggregated' | 'binance' | 'bybit'>('aggregated');
+  const [wizMappingMode, setWizMappingMode] = useState<any>('FX_CONVERTED_REFERENCE');
+  const [wizTargetAnchor, setWizTargetAnchor] = useState<number>(markets.find((m) => m.id === 'BTC/IDR')?.lastPrice || 0);
+  const [wizRefAnchor, setWizRefAnchor] = useState<number>(0);
   const [wizBeta, setWizBeta] = useState<number>(1.0);
   const [wizMaxDeviationBps, setWizMaxDeviationBps] = useState<number>(800);
   const [wizSpreadBps, setWizSpreadBps] = useState<number>(20);
@@ -188,18 +189,27 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
 
   const handleOpenNewWizard = () => {
     setEditingBotId(null);
+    setWizRefProvider('aggregated');
+    const liveAgg = aggregatedPrices[wizRefSymbol];
+    const livePx = resolveReferencePriceFromAggregate(liveAgg, 'aggregated');
+    if (livePx > 0) setWizRefAnchor(livePx);
+    if (wizPairObj?.lastPrice > 0) setWizTargetAnchor(wizPairObj.lastPrice);
     setActiveTab('wizard');
   };
 
   const handleEditBot = (bot: MMConsoleBot) => {
+    const refSym = bot.mapping?.referenceMarketSymbol || 'BTCUSDT';
+    const refProv = bot.mapping?.referenceProvider || 'aggregated';
+    const livePx = resolveReferencePriceFromAggregate(aggregatedPrices[refSym], refProv);
     setEditingBotId(bot.id);
     setWizPair(bot.targetMarketSymbol);
     setWizName(bot.name);
     setWizStrategy(bot.strategy === 'PRICE_FOLLOWER' ? 'PRICE_FOLLOWER' : 'DEPTH_LIQUIDITY_LADDER');
-    setWizRefSymbol(bot.mapping?.referenceMarketSymbol || 'BTCUSDT');
+    setWizRefSymbol(refSym);
+    setWizRefProvider(refProv);
     setWizMappingMode(bot.mapping?.mappingMode || 'PERCENTAGE_RETURN');
-    setWizTargetAnchor(bot.mapping?.targetAnchorPrice ?? 1500000000);
-    setWizRefAnchor(bot.mapping?.referenceAnchorPrice ?? 72450);
+    setWizTargetAnchor(bot.mapping?.targetAnchorPrice ?? (wizPairObj?.lastPrice || 0));
+    setWizRefAnchor(bot.mapping?.referenceAnchorPrice || livePx || 0);
     setWizBeta(bot.mapping?.sensitivityBeta ?? 1.0);
     setWizMaxDeviationBps(bot.mapping?.maxDeviationBps ?? 800);
     setWizBidLevels(bot.depthConfig?.numberOfBidLevels ?? 5);
@@ -227,7 +237,12 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
   // Live Real-Time Order Ladder Preview (Pratinjau Tangga Order) using shared quantLadder engine
   const previewLadder = useMemo(() => {
     const agg = aggregatedPrices[wizRefSymbol] || MMPriceFeedAggregatorService.getAggregatedPrice(wizRefSymbol);
-    const refCurrent = agg && agg.finalPrice > 0 ? agg.finalPrice : (wizRefAnchor || 72450);
+    const liveRefPrice = resolveReferencePriceFromAggregate(agg, wizRefProvider);
+    const isDirectMode =
+      wizMappingMode === 'FX_CONVERTED_REFERENCE' ||
+      wizMappingMode === 'DIRECT_EQUIVALENT' ||
+      wizMappingMode === 'DIRECT_PRICE';
+    const refCurrent = liveRefPrice > 0 ? liveRefPrice : isDirectMode ? 0 : wizRefAnchor || 0;
     const safeMinSpr = Math.max(1, Number(wizMinSpreadBps) || 15);
     const safeMaxSpr = Math.max(safeMinSpr, Number(wizMaxSpreadBps) || safeMinSpr);
     const safeMinLot = Math.max(0.000001, Number(wizMinimumLotSize) || 0.0001);
@@ -242,7 +257,7 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
         mapping: {
           targetMarketSymbol: wizPair,
           referenceMarketSymbol: wizRefSymbol,
-          referenceProvider: 'aggregated',
+          referenceProvider: wizRefProvider,
           mappingMode: wizMappingMode,
           targetAnchorPrice: Number(wizTargetAnchor),
           referenceAnchorPrice: Number(wizRefAnchor),
@@ -293,8 +308,8 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
         },
       },
       refCurrent,
-      fxRateIdr: fxRate.usdtIdrRate || 18200,
-      pairLastPrice: wizPairObj?.lastPrice || Number(wizTargetAnchor) || 1500000000,
+      fxRateIdr: fxRate.usdtIdrRate || 16250,
+      pairLastPrice: wizPairObj?.lastPrice || Number(wizTargetAnchor) || 0,
       amountDecimals: wizPairObj?.amountDecimals ?? 4,
       priceDecimals: wizPairObj?.priceDecimals ?? 0,
       deterministic: true,
@@ -309,6 +324,7 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
     wizPair,
     wizPairObj,
     wizRefSymbol,
+    wizRefProvider,
     aggregatedPrices,
     wizRefAnchor,
     wizTargetAnchor,
@@ -353,7 +369,7 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
     const sharedMapping = {
       targetMarketSymbol: wizPair,
       referenceMarketSymbol: wizRefSymbol,
-      referenceProvider: 'aggregated' as const,
+      referenceProvider: wizRefProvider,
       mappingMode: wizMappingMode,
       targetAnchorPrice: Number(wizTargetAnchor),
       referenceAnchorPrice: Number(wizRefAnchor),
@@ -470,11 +486,22 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
     setActiveTab('bots');
   };
 
-  // FX Interactive Calculator State
+  // FX Interactive Calculator State (live-synced to WS feeds & active FX rate)
   const [calcBaseCrypto, setCalcBaseCrypto] = useState<'BTC' | 'ETH' | 'SOL'>('BTC');
-  const [calcUsdtPrice, setCalcUsdtPrice] = useState<number>(72450.5);
-  const [calcFxRate, setCalcFxRate] = useState<number>(18200);
+  const [calcUsdtPrice, setCalcUsdtPrice] = useState<number>(() => aggregatedPrices['BTCUSDT']?.finalPrice || 0);
+  const [calcFxRate, setCalcFxRate] = useState<number>(() => fxRate.usdtIdrRate || 16250);
   const calculatedIdr = useMemo(() => calcUsdtPrice * calcFxRate, [calcUsdtPrice, calcFxRate]);
+
+  useEffect(() => {
+    const liveSym = `${calcBaseCrypto}USDT`;
+    const livePx = aggregatedPrices[liveSym]?.finalPrice;
+    if (livePx && livePx > 0 && calcUsdtPrice <= 0) {
+      setCalcUsdtPrice(livePx);
+    }
+    if (fxRate.usdtIdrRate > 0 && calcFxRate === 16250) {
+      setCalcFxRate(fxRate.usdtIdrRate);
+    }
+  }, [aggregatedPrices, fxRate.usdtIdrRate, calcBaseCrypto, calcUsdtPrice, calcFxRate]);
 
   return (
     <div className="space-y-5">
@@ -749,24 +776,47 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
                   </div>
 
                   {/* Mapping Details */}
-                  <div className="p-3 rounded-lg bg-[#101A15] border border-[#26372D] space-y-1 text-xs">
-                    <div className="flex justify-between text-[#A1ADA5]">
-                      <span>Reference Symbol:</span>
-                      <span className="text-[#34D399] font-mono font-bold">{bot.mapping.referenceMarketSymbol}</span>
-                    </div>
-                    <div className="flex justify-between text-[#A1ADA5]">
-                      <span>Mapping Mode:</span>
-                      <span className="text-[#F1F5F2] font-mono">{bot.mapping.mappingMode}</span>
-                    </div>
-                    <div className="flex justify-between text-[#A1ADA5]">
-                      <span>Sensitivity (Beta):</span>
-                      <span className="text-[#60A5FA] font-mono font-bold tabular-nums">{bot.mapping.sensitivityBeta}x</span>
-                    </div>
-                    <div className="flex justify-between text-[#A1ADA5]">
-                      <span>Target Spread:</span>
-                      <span className="text-[#EAB866] font-mono tabular-nums">{bot.targetSpreadBps} bps</span>
-                    </div>
-                  </div>
+                  {(() => {
+                    const prov = bot.mapping.referenceProvider || 'aggregated';
+                    const refSym = bot.mapping.referenceMarketSymbol;
+                    const agg = aggregatedPrices[refSym];
+                    const liveRef = resolveReferencePriceFromAggregate(agg, prov);
+                    const provLabel =
+                      prov === 'binance' ? 'Binance WS' : prov === 'bybit' ? 'Bybit WS' : 'Aggregated (60/40)';
+                    return (
+                      <div className="p-3 rounded-lg bg-[#101A15] border border-[#26372D] space-y-1 text-xs">
+                        <div className="flex justify-between text-[#A1ADA5]">
+                          <span>Reference Symbol:</span>
+                          <span className="text-[#34D399] font-mono font-bold">
+                            {refSym}{' '}
+                            <span className="text-[#A1ADA5] font-normal">({provLabel})</span>
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-[#A1ADA5]">
+                          <span>Live WS Ref Price:</span>
+                          <span className="text-[#F1F5F2] font-mono font-bold tabular-nums">
+                            {liveRef > 0
+                              ? refSym === 'USDTIDR'
+                                ? formatIDR(liveRef)
+                                : `$${liveRef.toLocaleString('en-US', { minimumFractionDigits: liveRef < 10 ? 4 : 2, maximumFractionDigits: liveRef < 10 ? 4 : 2 })}`
+                              : 'Waiting Live WS...'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-[#A1ADA5]">
+                          <span>Mapping Mode:</span>
+                          <span className="text-[#F1F5F2] font-mono">{bot.mapping.mappingMode}</span>
+                        </div>
+                        <div className="flex justify-between text-[#A1ADA5]">
+                          <span>Sensitivity (Beta):</span>
+                          <span className="text-[#60A5FA] font-mono font-bold tabular-nums">{bot.mapping.sensitivityBeta}x</span>
+                        </div>
+                        <div className="flex justify-between text-[#A1ADA5]">
+                          <span>Target Spread:</span>
+                          <span className="text-[#EAB866] font-mono tabular-nums">{bot.targetSpreadBps} bps</span>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Operational Metrics, Exposure & PnL */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
@@ -918,7 +968,7 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block font-semibold text-[#A1ADA5] mb-1">Strategi Bot</label>
                 <select
@@ -937,8 +987,8 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
                   value={wizRefSymbol}
                   onChange={(e) => {
                     setWizRefSymbol(e.target.value);
-                    const agg = aggregatedPrices[e.target.value];
-                    if (agg) setWizRefAnchor(agg.finalPrice);
+                    const livePx = resolveReferencePriceFromAggregate(aggregatedPrices[e.target.value], wizRefProvider);
+                    if (livePx > 0) setWizRefAnchor(livePx);
                   }}
                   className="w-full px-3 py-2 rounded-lg bg-[#101A15] border border-[#26372D] focus:border-[#10B981] outline-none text-[#F1F5F2] font-mono"
                 >
@@ -956,15 +1006,33 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
               </div>
 
               <div>
+                <label className="block font-semibold text-[#A1ADA5] mb-1">WS Feed Provider</label>
+                <select
+                  value={wizRefProvider}
+                  onChange={(e) => {
+                    const nextProv = e.target.value as 'aggregated' | 'binance' | 'bybit';
+                    setWizRefProvider(nextProv);
+                    const livePx = resolveReferencePriceFromAggregate(aggregatedPrices[wizRefSymbol], nextProv);
+                    if (livePx > 0) setWizRefAnchor(livePx);
+                  }}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101A15] border border-[#26372D] focus:border-[#10B981] outline-none text-[#34D399] font-mono font-semibold"
+                >
+                  <option value="aggregated" className="bg-[#101A15] text-[#F1F5F2]">Aggregated (60% Binance / 40% Bybit)</option>
+                  <option value="binance" className="bg-[#101A15] text-[#F1F5F2]">Binance Spot WS (@ticker)</option>
+                  <option value="bybit" className="bg-[#101A15] text-[#F1F5F2]">Bybit Spot WS (tickers.*)</option>
+                </select>
+              </div>
+
+              <div>
                 <label className="block font-semibold text-[#A1ADA5] mb-1">Mapping Mode</label>
                 <select
                   value={wizMappingMode}
                   onChange={(e) => setWizMappingMode(e.target.value as any)}
                   className="w-full px-3 py-2 rounded-lg bg-[#101A15] border border-[#26372D] focus:border-[#10B981] outline-none text-[#F1F5F2]"
                 >
+                  <option value="FX_CONVERTED_REFERENCE" className="bg-[#101A15] text-[#F1F5F2]">FX_CONVERTED_REFERENCE (USDT x Kurs IDR)</option>
                   <option value="PERCENTAGE_RETURN" className="bg-[#101A15] text-[#F1F5F2]">PERCENTAGE_RETURN (Anchor-Based Return)</option>
                   <option value="BETA_SCALED_RETURN" className="bg-[#101A15] text-[#F1F5F2]">BETA_SCALED_RETURN (Scaled Elasticity)</option>
-                  <option value="FX_CONVERTED_REFERENCE" className="bg-[#101A15] text-[#F1F5F2]">FX_CONVERTED_REFERENCE (USDT x Kurs IDR)</option>
                   <option value="DIRECT_PRICE" className="bg-[#101A15] text-[#F1F5F2]">DIRECT_PRICE (Mirroring 1:1)</option>
                 </select>
               </div>
@@ -1303,7 +1371,12 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
                 </div>
                 <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
                   <span className="text-[#A1ADA5]">
-                    Ref Price: <span className="text-[#F1F5F2] font-bold">${previewLadder.refCurrent.toLocaleString()}</span>
+                    Ref Price ({wizRefProvider}):{' '}
+                    <span className="text-[#F1F5F2] font-bold">
+                      {previewLadder.refCurrent > 0
+                        ? `$${previewLadder.refCurrent.toLocaleString('en-US', { maximumFractionDigits: previewLadder.refCurrent < 10 ? 4 : 2 })}`
+                        : 'Waiting WS'}
+                    </span>
                   </span>
                   <span className="text-[#A1ADA5]">
                     Calculated Mid: <span className="text-[#34D399] font-bold">{formatIDR(previewLadder.targetCalculatedMid)}</span>
@@ -1472,9 +1545,10 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
                 const isConnected = info.status === 'CONNECTED';
                 const isReconnecting = info.status === 'RECONNECTING' || info.status === 'CONNECTING';
                 const endpoint =
-                  providerKey === 'binance'
-                    ? 'wss://stream.binance.com:9443/ws'
-                    : 'wss://stream.bybit.com/v5/public/spot';
+                  info.endpoint ||
+                  (providerKey === 'binance'
+                    ? 'wss://stream.binance.com:9443/stream?streams=...@ticker'
+                    : 'wss://stream.bybit.com/v5/public/spot');
                 const title = providerKey === 'binance' ? 'Binance Spot WebSocket' : 'Bybit Spot WebSocket';
 
                 return (
@@ -1504,12 +1578,12 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
                         {info.status} ({info.latencyMs ?? 0}ms)
                       </span>
                     </div>
-                    <p className="text-xs text-[#A1ADA5]">
+                    <p className="text-xs text-[#A1ADA5] break-all">
                       Endpoint: <code className="text-[#F1F5F2]">{endpoint}</code>
                     </p>
                     <div className="text-xs text-[#A1ADA5] flex flex-wrap justify-between gap-2 pt-1 tabular-nums">
                       <span>Pairs Tracked: {info.symbolsTracked.length}</span>
-                      <span>Mode: {info.fallbackActive ? 'Simulated Failover' : 'Live Upstream WS'}</span>
+                      <span>Mode: {isConnected ? 'Live Upstream WS' : 'Reconnecting (No Mock)'}</span>
                       <span>
                         Last Tick:{' '}
                         {info.lastMessageTime > 0
@@ -1543,8 +1617,20 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
             </p>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-[#064E3B]/30 border border-[#10B981]/30 text-xs font-mono text-[#34D399]">
-            Formula Baku: <strong>{calcBaseCrypto}/IDR = {calcBaseCrypto}/USDT × USDT/IDR</strong>
+          <div className="p-3.5 rounded-xl bg-[#064E3B]/30 border border-[#10B981]/30 text-xs font-mono text-[#34D399] flex flex-wrap items-center justify-between gap-2">
+            <span>Formula Baku: <strong>{calcBaseCrypto}/IDR = {calcBaseCrypto}/USDT × USDT/IDR</strong></span>
+            <button
+              type="button"
+              onClick={() => {
+                const livePx = aggregatedPrices[`${calcBaseCrypto}USDT`]?.finalPrice || 0;
+                if (livePx > 0) setCalcUsdtPrice(livePx);
+                if (fxRate.usdtIdrRate > 0) setCalcFxRate(fxRate.usdtIdrRate);
+              }}
+              className="px-2.5 py-1 rounded bg-[#101A15] border border-[#10B981]/40 text-[#34D399] hover:bg-[#142019] inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Sync Live WS</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
@@ -1553,11 +1639,11 @@ export const MarketMakerConsolePanel: React.FC<{ onSuccessNotice?: (msg: string)
               <select
                 value={calcBaseCrypto}
                 onChange={(e) => {
-                  const c = e.target.value as any;
+                  const c = e.target.value as 'BTC' | 'ETH' | 'SOL';
                   setCalcBaseCrypto(c);
-                  if (c === 'BTC') setCalcUsdtPrice(22450.5);
-                  if (c === 'ETH') setCalcUsdtPrice(2010.25);
-                  if (c === 'SOL') setCalcUsdtPrice(85.8);
+                  const livePx = aggregatedPrices[`${c}USDT`]?.finalPrice || 0;
+                  setCalcUsdtPrice(livePx);
+                  if (fxRate.usdtIdrRate > 0) setCalcFxRate(fxRate.usdtIdrRate);
                 }}
                 className="w-full px-3 py-2 rounded-lg bg-[#101A15] border border-[#26372D] focus:border-[#10B981] outline-none text-[#F1F5F2] font-bold"
               >

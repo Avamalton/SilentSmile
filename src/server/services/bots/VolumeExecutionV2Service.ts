@@ -5,6 +5,7 @@ import { EngineManager } from '../../engine/engineManager';
 import { MarketPairConfig } from '../../engine/matchingEngine';
 import { PriceAggregatorWorker } from '../../workers/priceAggregatorWorker';
 import { PrecisionMath } from '../../ledger/PrecisionMath';
+import { resolveReferencePriceFromAggregate } from '../../../simulation/quantLadder';
 import {
   VolumeBotCheckpoint,
   VolumeBotConfig,
@@ -295,6 +296,11 @@ export class VolumeExecutionV2Service {
       )
         ? raw.referencePriceSource
         : 'HYBRID') as VolumeBotConfig['referencePriceSource'],
+      referenceProvider: (['aggregated', 'binance', 'bybit'].includes(
+        String(raw.referenceProvider || 'aggregated')
+      )
+        ? raw.referenceProvider
+        : 'aggregated') as NonNullable<VolumeBotConfig['referenceProvider']>,
       minPriceCollar: PrecisionMath.formatAtomicToDecimal(minCollarAtomic, pair.quotePrecision, true),
       maxPriceCollar: PrecisionMath.formatAtomicToDecimal(maxCollarAtomic, pair.quotePrecision, true),
       maxSlippageBps,
@@ -1377,30 +1383,36 @@ export class VolumeExecutionV2Service {
       return { ok: true, priceAtomic: bookMidAtomic, reason: 'INTERNAL_BOOK_MID' };
     }
 
-    // Check aggregated external feed if available
-    const refSymbol = `${pair.baseAsset}USDT`;
+    // Check live external WebSocket feed (respecting configured provider: aggregated / binance / bybit)
+    const refProvider = config.referenceProvider || 'aggregated';
+    const refSymbol = pair.baseAsset === 'USDT' && pair.quoteAsset === 'IDR' ? 'USDTIDR' : `${pair.baseAsset}USDT`;
     const agg = this.priceAggregator?.getAggregatedPrice(refSymbol);
     const fxCfg = this.priceAggregator?.getFxRate();
     const fxRate = fxCfg && fxCfg.usdtIdrRate > 0 ? fxCfg.usdtIdrRate : 16250;
+    const providerPrice = resolveReferencePriceFromAggregate(agg, refProvider);
 
-    if (agg && agg.finalPrice > 0) {
+    if (agg && providerPrice > 0) {
       const ageMs = nowMs - agg.lastUpdated;
-      const fxStale = pair.quoteAsset === 'IDR' && Boolean(fxCfg?.isStale);
+      const fxStale = pair.quoteAsset === 'IDR' && refSymbol !== 'USDTIDR' && Boolean(fxCfg?.isStale);
       if (ageMs > config.staleMarketDataMaxAgeMs || agg.status === 'STALE' || agg.status === 'INVALID' || fxStale) {
         if (config.referencePriceSource === 'AGGREGATED_FEED') {
           return {
             ok: false,
             priceAtomic: 0n,
             stale: true,
-            reason: `STALE_REFERENCE_DATA (age=${ageMs}ms > max=${config.staleMarketDataMaxAgeMs}ms, fxStale=${fxStale})`,
+            reason: `STALE_REFERENCE_DATA (${refProvider}:${refSymbol}, age=${ageMs}ms > max=${config.staleMarketDataMaxAgeMs}ms, fxStale=${fxStale})`,
           };
         }
       } else {
-        const quoteMultiplier = pair.quoteAsset === 'IDR' ? fxRate : 1;
-        const estimatedQuote = (agg.finalPrice * quoteMultiplier).toFixed(pair.quotePrecision);
+        const quoteMultiplier = refSymbol === 'USDTIDR' ? 1 : pair.quoteAsset === 'IDR' ? fxRate : 1;
+        const estimatedQuote = (providerPrice * quoteMultiplier).toFixed(pair.quotePrecision);
         const feedAtomic = PrecisionMath.parseDecimalToAtomic(estimatedQuote, pair.quotePrecision);
         if (feedAtomic > 0n) {
-          return { ok: true, priceAtomic: feedAtomic, reason: 'AGGREGATED_FEED' };
+          return {
+            ok: true,
+            priceAtomic: feedAtomic,
+            reason: `WS_FEED_${refProvider.toUpperCase()} (${refSymbol})`,
+          };
         }
       }
     } else if (config.referencePriceSource === 'AGGREGATED_FEED') {
@@ -1408,7 +1420,7 @@ export class VolumeExecutionV2Service {
         ok: false,
         priceAtomic: 0n,
         stale: true,
-        reason: `AGGREGATED_FEED_UNAVAILABLE (${refSymbol})`,
+        reason: `AGGREGATED_FEED_UNAVAILABLE (${refProvider}:${refSymbol})`,
       };
     }
 

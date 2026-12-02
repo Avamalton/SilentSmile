@@ -122,6 +122,97 @@ describe('Market Maker Workers Infrastructure', () => {
       binance.removeTickerListener(listener);
       binance.stop();
     });
+
+    it('parses real Binance @ticker stream frames without synthetic mid-prices or hardcoded volume', () => {
+      const sockets: MockWebSocket[] = [];
+      const binance = new BinanceWsHandler(['BTC/USDT'], {
+        socketFactory: () => {
+          const s = new MockWebSocket();
+          sockets.push(s);
+          return s;
+        },
+      });
+
+      const received: ExternalTicker[] = [];
+      binance.onTicker((t) => received.push(t));
+      binance.start();
+      sockets[0].simulateOpen();
+
+      // Genuine Binance Spot @ticker frame (uses c=lastPrice, b=bestBid, a=bestAsk, q=24h quote volume)
+      sockets[0].simulateMessage({
+        stream: 'btcusdt@ticker',
+        data: {
+          e: '24hrTicker',
+          E: 1730000000000,
+          s: 'BTCUSDT',
+          c: '60890.50',
+          b: '60889.10',
+          a: '60891.20',
+          h: '61500.00',
+          l: '59800.00',
+          v: '24510.5',
+          q: '1492560000.25',
+        },
+      });
+
+      expect(received).toHaveLength(1);
+      expect(received[0].lastPrice).toBe(60890.5);
+      expect(received[0].bidPrice).toBe(60889.1);
+      expect(received[0].askPrice).toBe(60891.2);
+      expect(received[0].volume24h).toBe(1492560000.25);
+      expect(binance.getStatus().endpoint).toContain('@ticker');
+
+      binance.stop();
+    });
+
+    it('merges Bybit v5 tickers.* snapshot and delta updates cleanly without fabricated spreads or volume', () => {
+      const sockets: MockWebSocket[] = [];
+      const bybit = new BybitWsHandler(['BTC/USDT'], {
+        socketFactory: () => {
+          const s = new MockWebSocket();
+          sockets.push(s);
+          return s;
+        },
+      });
+
+      const received: ExternalTicker[] = [];
+      bybit.onTicker((t) => received.push(t));
+      bybit.start();
+      sockets[0].simulateOpen();
+
+      // Initial snapshot message
+      sockets[0].simulateMessage({
+        topic: 'tickers.BTCUSDT',
+        type: 'snapshot',
+        ts: 1730000001000,
+        data: {
+          symbol: 'BTCUSDT',
+          lastPrice: '60895.00',
+          bid1Price: '60894.50',
+          ask1Price: '60895.50',
+          turnover24h: '725000123.45',
+        },
+      });
+
+      // Partial delta update that only updates bid1Price and omits lastPrice & turnover24h
+      sockets[0].simulateMessage({
+        topic: 'tickers.BTCUSDT',
+        type: 'delta',
+        ts: 1730000002000,
+        data: {
+          symbol: 'BTCUSDT',
+          bid1Price: '60895.00',
+        },
+      });
+
+      expect(received).toHaveLength(2);
+      expect(received[1].lastPrice).toBe(60895);
+      expect(received[1].bidPrice).toBe(60895);
+      expect(received[1].askPrice).toBe(60895.5); // Retained from snapshot, NOT fake * 1.0002
+      expect(received[1].volume24h).toBe(725000123.45); // Retained from snapshot, NOT hardcoded 890M
+
+      bybit.stop();
+    });
   });
 
   describe('WsClientMiddleware Error Handling & Exponential Backoff', () => {

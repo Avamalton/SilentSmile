@@ -1,4 +1,4 @@
-import { MMConsoleBot } from './mmConsoleTypes';
+import { AggregatedReferencePrice, MMConsoleBot } from './mmConsoleTypes';
 import { safeRound } from '../utils/formatters';
 
 export interface QuantLadderLevel {
@@ -37,6 +37,29 @@ export interface BuildQuantLadderParams {
   deterministic?: boolean;
 }
 
+export function resolveReferencePriceFromAggregate(
+  agg: AggregatedReferencePrice | undefined | null,
+  provider?: 'aggregated' | 'binance' | 'bybit'
+): number {
+  if (!agg || agg.status === 'INVALID' || agg.status === 'STALE') {
+    return 0;
+  }
+
+  if (provider === 'binance') {
+    if (agg.primaryProvider === 'binance' && agg.primaryPrice > 0) return agg.primaryPrice;
+    if (agg.secondaryProvider === 'binance' && (agg.secondaryPrice || 0) > 0) return agg.secondaryPrice!;
+    return 0;
+  }
+
+  if (provider === 'bybit') {
+    if (agg.primaryProvider === 'bybit' && agg.primaryPrice > 0) return agg.primaryPrice;
+    if (agg.secondaryProvider === 'bybit' && (agg.secondaryPrice || 0) > 0) return agg.secondaryPrice!;
+    return 0;
+  }
+
+  return agg.finalPrice > 0 ? agg.finalPrice : 0;
+}
+
 function roundToPrecision(val: number, decimals: number): number {
   const factor = Math.pow(10, Math.max(0, decimals));
   return Math.round(val * factor) / factor;
@@ -59,20 +82,42 @@ export function buildQuantBotLadder(params: BuildQuantLadderParams): QuantLadder
       ? rawRefCurrent
       : bot.mapping?.referenceAnchorPrice > 0
       ? bot.mapping.referenceAnchorPrice
-      : 72450;
+      : 0;
+
+  if (refCurrent <= 0) {
+    return {
+      refCurrent: 0,
+      targetCalculatedMid: pairLastPrice > 0 ? pairLastPrice : 0,
+      bestBid: 0,
+      bestAsk: 0,
+      effectiveSpreadBps: 0,
+      bidLevels: [],
+      askLevels: [],
+      totalBidValue: 0,
+      totalAskQty: 0,
+      totalAskValue: 0,
+      warning: `Menunggu feed WebSocket live untuk ${refSym} (${bot.mapping?.referenceProvider || 'aggregated'})`,
+    };
+  }
+
   const refAnchor = bot.mapping?.referenceAnchorPrice > 0 ? bot.mapping.referenceAnchorPrice : refCurrent;
   const targetAnchor = bot.mapping?.targetAnchorPrice > 0 ? bot.mapping.targetAnchorPrice : pairLastPrice;
   const beta = bot.mapping?.sensitivityBeta ?? 1.0;
 
   let targetMid = targetAnchor;
   const mode = bot.mapping?.mappingMode as string | undefined;
+  const isDirectFeedMode =
+    mode === 'FX_CONVERTED_REFERENCE' ||
+    mode === 'DIRECT_EQUIVALENT' ||
+    mode === 'DIRECT_PRICE' ||
+    (bot.mapping?.requiresFxConversion && mode !== 'PERCENTAGE_RETURN' && mode !== 'BETA_SCALED_RETURN');
 
   if (
     mode === 'FX_CONVERTED_REFERENCE' ||
     mode === 'DIRECT_EQUIVALENT' ||
     (bot.mapping?.requiresFxConversion && mode !== 'PERCENTAGE_RETURN' && mode !== 'BETA_SCALED_RETURN')
   ) {
-    targetMid = refSym === 'USDTIDR' ? refCurrent : refCurrent * (fxRateIdr > 0 ? fxRateIdr : 18200);
+    targetMid = refSym === 'USDTIDR' ? refCurrent : refCurrent * (fxRateIdr > 0 ? fxRateIdr : 16250);
   } else if (mode === 'DIRECT_PRICE') {
     targetMid = refCurrent;
   } else {
@@ -80,7 +125,8 @@ export function buildQuantBotLadder(params: BuildQuantLadderParams): QuantLadder
     targetMid = targetAnchor * (1 + beta * refReturn);
   }
 
-  if (bot.mapping?.maxDeviationBps && bot.mapping.maxDeviationBps > 0 && targetAnchor > 0) {
+  // Only clamp relative-return / anchor modes against targetAnchor; direct live WS modes track live market mid directly
+  if (!isDirectFeedMode && bot.mapping?.maxDeviationBps && bot.mapping.maxDeviationBps > 0 && targetAnchor > 0) {
     const maxDev = bot.mapping.maxDeviationBps / 10000;
     targetMid = Math.min(targetAnchor * (1 + maxDev), Math.max(targetAnchor * (1 - maxDev), targetMid));
   }

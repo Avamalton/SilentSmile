@@ -59,6 +59,7 @@ export interface VolumeBotConfig {
   aggressiveMaxTicks?: number;
 
   referencePriceSource: VolumeBotReferenceSource;
+  referenceProvider?: 'aggregated' | 'binance' | 'bybit';
   minPriceCollar: string;
   maxPriceCollar: string;
   maxSlippageBps: number;
@@ -262,6 +263,7 @@ export function buildPresetVolumeConfig(
     passiveOffsetTicks: 1,
     aggressiveMaxTicks: 2,
     referencePriceSource: 'HYBRID',
+    referenceProvider: 'aggregated',
     minPriceCollar: formatNum(minCollar, pair.priceDecimals),
     maxPriceCollar: formatNum(maxCollar, pair.priceDecimals),
     maxSlippageBps: 75,

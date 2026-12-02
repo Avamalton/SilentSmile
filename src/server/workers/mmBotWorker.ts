@@ -3,7 +3,7 @@ import { LedgerService } from '../ledger/ledgerService';
 import { EngineManager } from '../engine/engineManager';
 import { PriceAggregatorWorker } from './priceAggregatorWorker';
 import { MMConsoleBot } from '../../simulation/mmConsoleTypes';
-import { buildQuantBotLadder } from '../../simulation/quantLadder';
+import { buildQuantBotLadder, resolveReferencePriceFromAggregate } from '../../simulation/quantLadder';
 
 export class MMBotWorker {
   private dbMgr: DatabaseManager;
@@ -150,13 +150,15 @@ export class MMBotWorker {
     }
     this.botExecutionTimes.set(bot.id, now);
 
-    // Get reference asset price
+    // Get reference asset price respecting bot.mapping.referenceProvider (binance / bybit / aggregated)
     const refSymbol = bot.mapping?.referenceMarketSymbol || 'BTCUSDT';
+    const refProvider = bot.mapping?.referenceProvider || 'aggregated';
     const refAgg = this.priceAggregator.getAggregatedPrice(refSymbol);
-    if (!refAgg || refAgg.status === 'INVALID' || refAgg.status === 'STALE' || refAgg.finalPrice <= 0) {
+    const refCurrent = resolveReferencePriceFromAggregate(refAgg, refProvider);
+    if (!refAgg || refCurrent <= 0) {
       this.dbMgr.execute(
         'UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?',
-        [`Waiting for valid reference feed (${refSymbol})`, now, bot.id]
+        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id]
       );
       return;
     }
@@ -194,8 +196,8 @@ export class MMBotWorker {
 
     const ladder = buildQuantBotLadder({
       bot,
-      refCurrent: refAgg.finalPrice,
-      fxRateIdr: fxRate.usdtIdrRate || 18200,
+      refCurrent,
+      fxRateIdr: fxRate.usdtIdrRate || 16250,
       pairLastPrice: pairRow.last_price || 1000000000,
       amountDecimals: basePrec,
       priceDecimals: quotePrec,

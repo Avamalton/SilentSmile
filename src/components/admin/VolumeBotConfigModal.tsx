@@ -541,6 +541,25 @@ export const VolumeBotConfigModal: React.FC<VolumeBotConfigModalProps> = ({
                   <option value="AGGREGATED_FEED">AGGREGATED_FEED</option>
                 </select>
               </div>
+              {config.referencePriceSource !== 'INTERNAL_BOOK' && (
+                <div>
+                  <label className="block text-[#A1ADA5] font-semibold mb-1">WS Feed Provider</label>
+                  <select
+                    value={config.referenceProvider || 'aggregated'}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        referenceProvider: e.target.value as 'aggregated' | 'binance' | 'bybit',
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#142019] border border-[#26372D] text-[#34D399] font-mono font-semibold"
+                  >
+                    <option value="aggregated">Aggregated (60% Binance / 40% Bybit)</option>
+                    <option value="binance">Binance Spot WS Only</option>
+                    <option value="bybit">Bybit Spot WS Only</option>
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block text-[#A1ADA5] font-semibold mb-1">
                   Min Price Collar ({selectedPair.quoteAsset})

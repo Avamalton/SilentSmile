@@ -12,7 +12,7 @@ import {
   CryptographicAuditEvent,
 } from '../src/simulation/mmConsoleTypes';
 import { AssetNetworkService } from '../src/simulation/assetNetworkService';
-import { buildQuantBotLadder } from '../src/simulation/quantLadder';
+import { buildQuantBotLadder, resolveReferencePriceFromAggregate } from '../src/simulation/quantLadder';
 import { DatabaseManager } from '../src/server/db/database';
 import { runMigrations } from '../src/server/db/migrations';
 
@@ -686,6 +686,100 @@ describe('SilentSmile Market Maker Console — Master Test Suite', () => {
       expect(res.bidLevels).toHaveLength(0);
       expect(res.askLevels).toHaveLength(5);
       expect(res.warning).toContain('Max Total Bid Value');
+    });
+
+    it('resolves binance/bybit/aggregated WS prices selectively and tracks live FX_CONVERTED_REFERENCE without stale clamping', () => {
+      const dualAgg = {
+        symbol: 'BTCUSDT',
+        finalPrice: 60892,
+        primaryPrice: 60890,
+        primaryProvider: 'binance' as const,
+        secondaryPrice: 60895,
+        secondaryProvider: 'bybit' as const,
+        spreadBps: 0.8,
+        bidPrice: 60891,
+        askPrice: 60893,
+        confidenceScore: 98,
+        sourceCount: 2,
+        lastUpdated: Date.now(),
+        status: 'FRESH' as const,
+      };
+
+      expect(resolveReferencePriceFromAggregate(dualAgg, 'binance')).toBe(60890);
+      expect(resolveReferencePriceFromAggregate(dualAgg, 'bybit')).toBe(60895);
+      expect(resolveReferencePriceFromAggregate(dualAgg, 'aggregated')).toBe(60892);
+      expect(resolveReferencePriceFromAggregate({ ...dualAgg, status: 'STALE' }, 'binance')).toBe(0);
+      expect(
+        resolveReferencePriceFromAggregate(
+          { ...dualAgg, secondaryPrice: undefined, secondaryProvider: undefined },
+          'bybit'
+        )
+      ).toBe(0);
+
+      // Even if targetAnchorPrice (1.485B) and maxDeviationBps (500 bps) are stale, FX_CONVERTED_REFERENCE follows live WS directly
+      const fxBotConfig: Pick<MMConsoleBot, 'strategy' | 'mapping' | 'depthConfig' | 'riskProfile' | 'targetSpreadBps'> = {
+        strategy: 'DEPTH_LIQUIDITY_LADDER',
+        targetSpreadBps: 20,
+        mapping: {
+          targetMarketSymbol: 'BTC/IDR',
+          referenceMarketSymbol: 'BTCUSDT',
+          referenceProvider: 'binance',
+          mappingMode: 'FX_CONVERTED_REFERENCE',
+          targetAnchorPrice: 1485600000,
+          referenceAnchorPrice: 92450,
+          sensitivityBeta: 1.0,
+          maxDeviationBps: 500,
+          requiresFxConversion: true,
+          fxPair: 'USDT/IDR',
+          mappingEnabled: true,
+        },
+        depthConfig: {
+          numberOfBidLevels: 2,
+          numberOfAskLevels: 2,
+          spacingMode: 'FIXED_SPACING',
+          bidLevels: [],
+          askLevels: [],
+          randomizeQuantity: false,
+          randomMinQtyPct: 100,
+          randomMaxQtyPct: 100,
+          amountOrderLevel: 0.05,
+          qtyAmountRandom: 0,
+          minSpreadBps: 20,
+          maxSpreadBps: 40,
+        },
+        riskProfile: {
+          maxOrderNotional: 500000000,
+          maxOpenOrders: 10,
+          maxInventoryQuote: 5000000000,
+          maxInventoryBase: 100,
+          maxTotalBidValue: 500000000,
+          maxTotalAskQty: 10,
+          customTickSize: 1000,
+          minimumLotSize: 0.0001,
+          antiStackingActive: true,
+          maxDailyTurnover: 5000000000,
+          maxDailyLoss: 50000000,
+          maxDrawdownPct: 10,
+          maxPriceDeviationBps: 500,
+          maxSpreadBps: 200,
+          maxDataAgeMs: 30000,
+          maxCancelReplacePerMin: 120,
+          killSwitchActive: false,
+        },
+      };
+
+      const binanceRef = resolveReferencePriceFromAggregate(dualAgg, 'binance');
+      const ladder = buildQuantBotLadder({
+        bot: fxBotConfig,
+        refCurrent: binanceRef,
+        fxRateIdr: 16250,
+        pairLastPrice: 1485600000,
+        amountDecimals: 4,
+        priceDecimals: 0,
+      });
+
+      // 60890 * 16250 = 989,462,500 IDR (must NOT be clamped to 1,411,320,000!)
+      expect(ladder.targetCalculatedMid).toBe(989463000);
     });
   });
 });

@@ -46,7 +46,7 @@ export class BinanceWsHandler {
     this.middleware = new WsClientMiddleware({
       provider: 'binance',
       urlFactory: () => {
-        const streamNames = this.symbols.map((s) => `${s}@bookTicker`).join('/');
+        const streamNames = this.symbols.map((s) => `${s}@ticker`).join('/');
         return `wss://stream.binance.com:9443/stream?streams=${streamNames}`;
       },
       socketFactory: options?.socketFactory,
@@ -113,6 +113,7 @@ export class BinanceWsHandler {
       provider: 'binance' as const,
       status: metrics.status,
       readyState: metrics.readyState,
+      endpoint: `wss://stream.binance.com:9443/stream?streams=${this.symbols.map((s) => `${s}@ticker`).join('/')}`,
       symbolsTracked: this.symbols,
       lastMessageTime: this.lastMessageTime,
       latencyMs: this.lastLatencyMs,
@@ -138,11 +139,33 @@ export class BinanceWsHandler {
   private handleRawTicker(p: any) {
     if (!p || !p.s) return;
     const sym = String(p.s).toUpperCase();
-    const bidPrice = parseFloat(p.b);
-    const askPrice = parseFloat(p.a);
-    if (!Number.isFinite(bidPrice) || !Number.isFinite(askPrice) || bidPrice <= 0 || askPrice <= 0) return;
+    const rawLast = parseFloat(p.c);
+    const rawBid = parseFloat(p.b);
+    const rawAsk = parseFloat(p.a);
 
-    const midPrice = (bidPrice + askPrice) / 2;
+    const hasLast = Number.isFinite(rawLast) && rawLast > 0;
+    const hasBid = Number.isFinite(rawBid) && rawBid > 0;
+    const hasAsk = Number.isFinite(rawAsk) && rawAsk > 0;
+
+    if (!hasLast && (!hasBid || !hasAsk)) return;
+
+    const lastPrice = hasLast ? rawLast : (rawBid + rawAsk) / 2;
+    const bidPrice = hasBid ? rawBid : lastPrice;
+    const askPrice = hasAsk ? rawAsk : lastPrice;
+    if (!Number.isFinite(lastPrice) || !Number.isFinite(bidPrice) || !Number.isFinite(askPrice)) return;
+    if (lastPrice <= 0 || bidPrice <= 0 || askPrice <= 0) return;
+
+    const rawQuoteVol = parseFloat(p.q);
+    const rawBaseVol = parseFloat(p.v);
+    const volume24h =
+      Number.isFinite(rawQuoteVol) && rawQuoteVol >= 0
+        ? rawQuoteVol
+        : Number.isFinite(rawBaseVol) && rawBaseVol >= 0
+        ? rawBaseVol * lastPrice
+        : 0;
+    const rawHigh = parseFloat(p.h);
+    const rawLow = parseFloat(p.l);
+
     const now = Date.now();
     const eventTime = Number(p.E || p.T || 0);
     const latency = eventTime > 0 ? Math.max(1, now - eventTime) : 22;
@@ -153,8 +176,10 @@ export class BinanceWsHandler {
       symbol: sym,
       bidPrice,
       askPrice,
-      lastPrice: midPrice,
-      volume24h: 1500000000,
+      lastPrice,
+      volume24h,
+      high24h: Number.isFinite(rawHigh) && rawHigh > 0 ? rawHigh : undefined,
+      low24h: Number.isFinite(rawLow) && rawLow > 0 ? rawLow : undefined,
       timestamp: now,
       latencyMs: latency,
     };
