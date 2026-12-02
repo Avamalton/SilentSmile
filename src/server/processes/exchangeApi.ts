@@ -385,7 +385,7 @@ export async function startExchangeApi() {
   const engineManager = EngineManager.getInstance(dbManager, ledgerService);
   await engineManager.initialize();
 
-  seedDefaultAccounts(dbManager, authService, ledgerService);
+  await seedDefaultAccounts(dbManager, authService, ledgerService);
 
   const jobQueue = new BotJobQueueService(dbManager);
   const heartbeatService = new WorkerHeartbeatService(dbManager);
@@ -481,10 +481,10 @@ export async function startExchangeApi() {
 
   await mountFrontendMiddleware(app, server, enableViteHmr);
 
-  const pushApiHeartbeat = () => {
+  const pushApiHeartbeat = async () => {
     try {
       const t = metricsCollector.getTelemetrySnapshot();
-      heartbeatService.upsertHeartbeat({
+      await heartbeatService.upsertHeartbeat({
         workerId,
         serviceRole: 'exchange-api',
         status: 'HEALTHY',
@@ -499,8 +499,8 @@ export async function startExchangeApi() {
       });
     } catch {}
   };
-  pushApiHeartbeat();
-  const hbTimer = setInterval(pushApiHeartbeat, 5000);
+  await pushApiHeartbeat();
+  const hbTimer = setInterval(() => void pushApiHeartbeat(), 5000);
 
   await new Promise<void>((resolve) => {
     server.listen(PORT, '0.0.0.0', () => resolve());
@@ -541,15 +541,15 @@ export async function startExchangeApi() {
     }
   };
 
+  const gracefulShutdown = async () => {
+    cleanupChildren();
+    await heartbeatService.markStopped(workerId).catch(() => {});
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await dbManager.close().catch(() => {});
+    process.exit(0);
+  };
+
   process.on('exit', cleanupChildren);
-  process.on('SIGTERM', () => {
-    cleanupChildren();
-    heartbeatService.markStopped(workerId);
-    server.close(() => process.exit(0));
-  });
-  process.on('SIGINT', () => {
-    cleanupChildren();
-    heartbeatService.markStopped(workerId);
-    server.close(() => process.exit(0));
-  });
+  process.on('SIGTERM', () => void gracefulShutdown());
+  process.on('SIGINT', () => void gracefulShutdown());
 }

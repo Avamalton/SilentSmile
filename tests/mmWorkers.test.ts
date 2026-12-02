@@ -552,15 +552,16 @@ describe('Market Maker Workers Infrastructure', () => {
 
     beforeEach(async () => {
       // Create user and give initial balance
-      dbMgr.execute(
-        `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', 2, ?, ?)`,
-        [testBotUserId, 'bot1@silentsmile.io', 'hash', 'MM', Date.now(), Date.now()]
+      await dbMgr.execute(
+        `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', 2, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
+        [testBotUserId, 'bot1@silentsmile.io', 'hash', 'market_maker', Date.now(), Date.now()]
       );
 
       // Deposit 10 BTC (in satoshis: 10 * 1e8) and 1,000,000,000 IDR into bot account
-      ledger.deposit(testBotUserId, 'BTC', 10 * 100000000, 'dep_bot_btc_01', 'Initial bot base balance');
-      ledger.deposit(testBotUserId, 'IDR', 1000000000, 'dep_bot_idr_01', 'Initial bot quote balance');
+      await ledger.deposit(testBotUserId, 'BTC', 10 * 100000000, 'dep_bot_btc_01', 'Initial bot base balance');
+      await ledger.deposit(testBotUserId, 'IDR', 1000000000, 'dep_bot_idr_01', 'Initial bot quote balance');
 
       priceAggregator = new PriceAggregatorWorker();
       priceAggregator.setFxRate(16000, 'BANK_INDONESIA', 'system');
@@ -590,7 +591,7 @@ describe('Market Maker Workers Infrastructure', () => {
     it('executes bot cycle, applies anti-stacking, and enforces custom tick size & minimum lot size', async () => {
       // Insert a test bot with custom tick size = 10, min lot = 0.001, antiStackingActive = true
       const botId = 'test-mm-bot-btc-idr';
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO mm_bots (
           id, name, strategy, account_id, target_market_symbol, status, dry_run,
           mapping_config_json, depth_config_json, risk_profile_json, created_by, created_at, updated_at
@@ -643,7 +644,7 @@ describe('Market Maker Workers Infrastructure', () => {
       await mmWorker.executeCycle();
 
       // Check that orders have been placed in matching engine
-      const orders = dbMgr.query<any>(
+      const orders = await dbMgr.query<any>(
         "SELECT * FROM orders WHERE user_id = ? AND pair_id = 'BTC/IDR' AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
         [testBotUserId]
       );
@@ -660,7 +661,7 @@ describe('Market Maker Workers Infrastructure', () => {
       const firstCycleOrderIds = orders.map((o) => o.id);
       await mmWorker.executeCycle();
 
-      const secondCycleOrders = dbMgr.query<any>(
+      const secondCycleOrders = await dbMgr.query<any>(
         "SELECT * FROM orders WHERE user_id = ? AND pair_id = 'BTC/IDR' AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
         [testBotUserId]
       );

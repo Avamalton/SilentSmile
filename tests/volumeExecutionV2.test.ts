@@ -63,7 +63,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
   }
 
   beforeEach(async () => {
-    DatabaseManager.resetInstance();
+    await DatabaseManager.resetInstance();
     dbMgr = DatabaseManager.createIsolated(':memory:');
     await dbMgr.initialize();
     await runMigrations(dbMgr);
@@ -78,18 +78,19 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       { id: traderActor.userId, email: 'trader.test@silentsmile.io', role: 'trader' },
       { id: counterActorId, email: 'counter.test@silentsmile.io', role: 'trader' },
     ]) {
-      dbMgr.execute(
-        `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
-         VALUES (?, ?, 'hash', ?, 'active', 2, ?, ?)`,
+      await dbMgr.execute(
+        `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+         VALUES (?, ?, 'hash', ?, 'active', 2, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
         [u.id, u.email, u.role, now, now]
       );
     }
 
     // Fund counterparty and MM test account legitimately
-    ledger.deposit(mmActor.userId, 'IDR', 500000000, 'dep_mm_idr');
-    ledger.deposit(mmActor.userId, 'BTC', 100000000, 'dep_mm_btc');
-    ledger.deposit(counterActorId, 'IDR', 500000000, 'dep_cnt_idr');
-    ledger.deposit(counterActorId, 'BTC', 200000000, 'dep_cnt_btc');
+    await ledger.deposit(mmActor.userId, 'IDR', 500000000, 'dep_mm_idr');
+    await ledger.deposit(mmActor.userId, 'BTC', 100000000, 'dep_mm_btc');
+    await ledger.deposit(counterActorId, 'IDR', 500000000, 'dep_cnt_idr');
+    await ledger.deposit(counterActorId, 'BTC', 200000000, 'dep_cnt_btc');
 
     engineManager = new EngineManager(dbMgr, ledger);
     await engineManager.initialize();
@@ -107,7 +108,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         strategy: 'PASSIVE_LIMIT',
         passiveOffsetTicks: 5,
@@ -145,7 +146,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 400000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         targetVolume: '0.05000000',
         minSliceSize: '0.01000000',
@@ -166,9 +167,9 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
   });
 
   it('3. Duplicate trade prevention: recording the same trade_id twice never double-counts', async () => {
-    const bot = volumeService.createBot(baseConfig(), mmActor, { deploy: true });
+    const bot = await volumeService.createBot(baseConfig(), mmActor, { deploy: true });
 
-    const first = volumeService.recordBotTradeAtomic({
+    const first = await volumeService.recordBotTradeAtomic({
       botId: bot.id,
       tradeId: 'trd_dedupe_001',
       orderId: 'ord_dedupe_001',
@@ -184,7 +185,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       timestamp: Date.now(),
       orderStatusAfter: 'FILLED',
     });
-    const second = volumeService.recordBotTradeAtomic({
+    const second = await volumeService.recordBotTradeAtomic({
       botId: bot.id,
       tradeId: 'trd_dedupe_001',
       orderId: 'ord_dedupe_001',
@@ -204,7 +205,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(first).toBe(true);
     expect(second).toBe(false);
 
-    const fetched = volumeService.getBotById(bot.id, mmActor);
+    const fetched = await volumeService.getBotById(bot.id, mmActor);
     expect(fetched.metrics.executedQtyAtomic).toBe('1000000');
     expect(fetched.metrics.totalTradesCount).toBe(1);
   });
@@ -236,12 +237,12 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
   it('6. Insufficient balance protection: LIVE mode risk-locks on insufficient balance without injecting funds', async () => {
     const poorUser = 'usr_poor_01';
     const now = Date.now();
-    dbMgr.execute(
+    await dbMgr.execute(
       `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
        VALUES (?, 'poor@silentsmile.io', 'h', 'market_maker', 'active', 2, ?, ?)`,
       [poorUser, now, now]
     );
-    ledger.deposit(poorUser, 'IDR', 1000, 'dep_poor_only_1000'); // Only 1,000 IDR
+    await ledger.deposit(poorUser, 'IDR', 1000, 'dep_poor_only_1000'); // Only 1,000 IDR
 
     const engine = engineManager.getEngine('BTC/IDR');
     await engine.submitOrder({
@@ -252,7 +253,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 5000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         accountId: poorUser,
         targetVolume: '0.02000000',
@@ -269,7 +270,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(res.riskState.balanceRejections).toBeGreaterThan(0);
     expect(res.metrics.executedQtyAtomic).toBe('0');
     // Verify balance was NOT inflated
-    expect(ledger.getBalance(poorUser, 'IDR').available).toBe(1000);
+    expect((await ledger.getBalance(poorUser, 'IDR')).available).toBe(1000);
   });
 
   it('7. Insufficient inventory cap: enforces maxBaseInventory cap before BUY execution', async () => {
@@ -283,7 +284,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     });
 
     // mmActor already holds 1.0 BTC (`100000000`), cap maxBaseInventory to 0.5 BTC
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         maxBaseInventory: '0.50000000',
       }),
@@ -309,7 +310,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 5000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         strategy: 'AGGRESSIVE_LIMIT',
         executionSide: 'BUY',
@@ -343,7 +344,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 5000000,
     });
 
-    const botSlippage = volumeService.createBot(
+    const botSlippage = await volumeService.createBot(
       baseConfig({
         strategy: 'AGGRESSIVE_LIMIT',
         maxSlippageBps: 100, // 1% max slippage
@@ -357,7 +358,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(slipRes.metrics.totalTradesCount).toBe(0);
 
     // Price collar rejection (maxPriceCollar = 1,300,000,000 < ask 1,400,000,000)
-    const botCollar = volumeService.createBot(
+    const botCollar = await volumeService.createBot(
       baseConfig({
         strategy: 'AGGRESSIVE_LIMIT',
         maxSlippageBps: 5000,
@@ -384,7 +385,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     });
 
     // Slice = 0.01 BTC @ 1.5B = 15,000,000 IDR; set maxCumulativeExposure = 20,000,000 IDR
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         targetVolume: '0.05000000',
         minSliceSize: '0.01000000',
@@ -418,7 +419,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         targetVolume: '0.05000000',
         minSliceSize: '0.01000000',
@@ -450,10 +451,10 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const initialAvail = ledger.getBalance(mmActor.userId, 'IDR').available;
+    const initialAvail = (await ledger.getBalance(mmActor.userId, 'IDR')).available;
     const t0 = 1_700_000_000_000;
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         strategy: 'PASSIVE_LIMIT',
         passiveOffsetTicks: 5,
@@ -468,14 +469,14 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
 
     const res1 = await volumeService.executeBotCycle(bot.id, t0);
     expect(res1.metrics.openOrdersCount).toBe(1);
-    expect(ledger.getBalance(mmActor.userId, 'IDR').lockedOrder).toBeGreaterThan(0);
+    expect((await ledger.getBalance(mmActor.userId, 'IDR')).lockedOrder).toBeGreaterThan(0);
 
     // Advance clock past orderTimeoutMs (2000ms) but before nextScheduledAt
     const res2 = await volumeService.executeBotCycle(bot.id, t0 + 2500);
     expect(res2.metrics.expiredOrdersCount).toBe(1);
     expect(res2.metrics.openOrdersCount).toBe(0);
-    expect(ledger.getBalance(mmActor.userId, 'IDR').lockedOrder).toBe(0);
-    expect(ledger.getBalance(mmActor.userId, 'IDR').available).toBe(initialAvail);
+    expect((await ledger.getBalance(mmActor.userId, 'IDR')).lockedOrder).toBe(0);
+    expect((await ledger.getBalance(mmActor.userId, 'IDR')).available).toBe(initialAvail);
   });
 
   it('13. Partial fill retry limit transitions bot to RISK_LOCKED after exceeding retry threshold', async () => {
@@ -490,7 +491,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     });
 
     const t0 = 1_700_000_100_000;
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         targetVolume: '0.05000000',
         minSliceSize: '0.01000000',
@@ -544,7 +545,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 5000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         strategy: 'PASSIVE_LIMIT',
         passiveOffsetTicks: 5,
@@ -565,7 +566,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(stopped.metrics.cancelledOrdersCount).toBe(1);
     // Manual order MUST remain untouched in book and DB!
     expect(engine.book.orderMap.has(manualOrd.orderId)).toBe(true);
-    const manualRow = dbMgr.queryOne<any>('SELECT status FROM orders WHERE id = ?', [manualOrd.orderId]);
+    const manualRow = await dbMgr.queryOne<any>('SELECT status FROM orders WHERE id = ?', [manualOrd.orderId]);
     expect(manualRow.status).toBe('NEW');
   });
 
@@ -579,7 +580,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({
         strategy: 'PASSIVE_LIMIT',
         passiveOffsetTicks: 5,
@@ -593,7 +594,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     const afterPlace = await volumeService.executeBotCycle(bot.id);
     expect(afterPlace.metrics.openOrdersCount).toBe(1);
 
-    const hist = volumeService.getBotHistory(bot.id, mmActor);
+    const hist = await volumeService.getBotHistory(bot.id, mmActor);
     const botOrdId = hist.orders[0].id;
     const botOrdPrice = Number(hist.orders[0].price_atomic);
 
@@ -612,20 +613,20 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     const restartedVolumeSvc = new VolumeExecutionV2Service(dbMgr, ledger, restartedEngineMgr);
     await restartedVolumeSvc.recoverAll();
 
-    const recovered = restartedVolumeSvc.getBotById(bot.id, mmActor);
+    const recovered = await restartedVolumeSvc.getBotById(bot.id, mmActor);
     expect(recovered.metrics.executedQtyAtomic).toBe('1000000');
     expect(recovered.metrics.totalTradesCount).toBe(1);
 
     // Calling recoverAll() again must remain idempotent (zero double-counting)
     await restartedVolumeSvc.recoverAll();
-    const recoveredAgain = restartedVolumeSvc.getBotById(bot.id, mmActor);
+    const recoveredAgain = await restartedVolumeSvc.getBotById(bot.id, mmActor);
     expect(recoveredAgain.metrics.executedQtyAtomic).toBe('1000000');
     expect(recoveredAgain.metrics.totalTradesCount).toBe(1);
     expect(botOrdId).toBeTruthy();
   });
 
   it('16. Idempotent order submission: duplicate idempotencyKey returns existing order without placing twice', async () => {
-    const bot = volumeService.createBot(
+    const bot = await volumeService.createBot(
       baseConfig({ executionMode: 'SIMULATION' }),
       mmActor,
       { deploy: true }
@@ -647,7 +648,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(first.duplicate).toBe(false);
     expect(second.duplicate).toBe(true);
     expect(second.order.id).toBe(first.order.id);
-    expect(volumeService.getBotById(bot.id, mmActor).metrics.submittedOrdersCount).toBe(1);
+    expect((await volumeService.getBotById(bot.id, mmActor)).metrics.submittedOrdersCount).toBe(1);
   });
 
   it('17. SIMULATION isolation: never mutates ledger_accounts, orders, or real trades tables', async () => {
@@ -660,12 +661,12 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const mmIdrBefore = ledger.getBalance(mmActor.userId, 'IDR').available;
-    const mmBtcBefore = ledger.getBalance(mmActor.userId, 'BTC').available;
-    const realOrdersBefore = dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM orders')!.c;
-    const realTradesBefore = dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM trades')!.c;
+    const mmIdrBefore = (await ledger.getBalance(mmActor.userId, 'IDR')).available;
+    const mmBtcBefore = (await ledger.getBalance(mmActor.userId, 'BTC')).available;
+    const realOrdersBefore = (await dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM orders'))!.c;
+    const realTradesBefore = (await dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM trades'))!.c;
 
-    const simBot = volumeService.createBot(
+    const simBot = await volumeService.createBot(
       baseConfig({
         executionMode: 'SIMULATION',
         environment: 'SANDBOX',
@@ -682,31 +683,31 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(BigInt(afterSim.metrics.executedQtyAtomic)).toBeGreaterThan(0n);
 
     // Real ledger, real orders, and real trades MUST remain untouched!
-    expect(ledger.getBalance(mmActor.userId, 'IDR').available).toBe(mmIdrBefore);
-    expect(ledger.getBalance(mmActor.userId, 'BTC').available).toBe(mmBtcBefore);
-    expect(dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM orders')!.c).toBe(realOrdersBefore);
-    expect(dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM trades')!.c).toBe(realTradesBefore);
-    expect(ledger.verifyLedgerIntegrity().isValid).toBe(true);
+    expect((await ledger.getBalance(mmActor.userId, 'IDR')).available).toBe(mmIdrBefore);
+    expect((await ledger.getBalance(mmActor.userId, 'BTC')).available).toBe(mmBtcBefore);
+    expect((await dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM orders'))!.c).toBe(realOrdersBefore);
+    expect((await dbMgr.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM trades'))!.c).toBe(realTradesBefore);
+    expect((await ledger.verifyLedgerIntegrity()).isValid).toBe(true);
   });
 
   it('18. Authorization, ownership, config rollback, and legacy migration', async () => {
-    const bot = volumeService.createBot(baseConfig({ targetVolume: '0.05000000' }), mmActor, { deploy: true });
+    const bot = await volumeService.createBot(baseConfig({ targetVolume: '0.05000000' }), mmActor, { deploy: true });
 
     // Unowned trader cannot read or stop mmActor's bot
-    expect(() => volumeService.getBotById(bot.id, traderActor)).toThrow(/Forbidden/);
+    await expect(volumeService.getBotById(bot.id, traderActor)).rejects.toThrow(/Forbidden/);
     await expect(volumeService.stopBot(bot.id, traderActor)).rejects.toThrow(/Forbidden/);
 
     // Update config to v2 and rollback to v1
-    const v2 = volumeService.updateBot(bot.id, { targetVolume: '0.10000000' }, mmActor);
+    const v2 = await volumeService.updateBot(bot.id, { targetVolume: '0.10000000' }, mmActor);
     expect(v2.configVersion).toBe(2);
     expect(v2.metrics.targetVolume).toBe('0.1');
 
-    const rolled = volumeService.rollbackBotConfig(bot.id, 1, mmActor);
+    const rolled = await volumeService.rollbackBotConfig(bot.id, 1, mmActor);
     expect(rolled.configVersion).toBe(3);
     expect(rolled.metrics.targetVolume).toBe('0.05');
 
     // Legacy migration preserves source mapping without duplication
-    const mig1 = volumeService.migrateLegacyAutoTradeBot(
+    const mig1 = await volumeService.migrateLegacyAutoTradeBot(
       {
         id: 'legacy_BTC/IDR',
         targetPair: 'BTC/IDR',
@@ -719,7 +720,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       },
       adminActor
     );
-    const mig2 = volumeService.migrateLegacyAutoTradeBot(
+    const mig2 = await volumeService.migrateLegacyAutoTradeBot(
       {
         id: 'legacy_BTC/IDR',
         targetPair: 'BTC/IDR',
@@ -734,10 +735,10 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     expect(mig1.id).toBe(mig2.id);
     expect(mig1.migratedFromLegacyId).toBe('legacy_BTC/IDR');
 
-    authService.register('mm.jwt.test@silentsmile.io', 'SecurePass123!', 'admin');
+    await authService.register('mm.jwt.test@silentsmile.io', 'SecurePass123!', 'admin');
     const loginRes = await authService.login('mm.jwt.test@silentsmile.io', 'SecurePass123!', '127.0.0.1', 'Vitest');
     expect(loginRes.accessToken).toBeTruthy();
-    const verified = authService.verifyAccessToken(loginRes.accessToken!);
+    const verified = await authService.verifyAccessToken(loginRes.accessToken!);
     expect(verified.email).toBe('mm.jwt.test@silentsmile.io');
     expect(verified.role).toBe('admin');
   });
@@ -752,7 +753,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
       amount: 10000000,
     });
 
-    const twap = volumeService.createBot(
+    const twap = await volumeService.createBot(
       baseConfig({
         strategy: 'TWAP',
         executionMode: 'SIMULATION',
@@ -770,7 +771,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     const twapAfter = await volumeService.executeBotCycle(twap.id);
     expect(twapAfter.metrics.executedQtyAtomic).toBe('1000000');
 
-    const vwap = volumeService.createBot(
+    const vwap = await volumeService.createBot(
       baseConfig({
         strategy: 'VWAP',
         executionMode: 'SIMULATION',
@@ -786,7 +787,7 @@ describe('Volume Execution V2 Engine — Institutional Authoritative Suite', () 
     const vwapAfter = await volumeService.executeBotCycle(vwap.id);
     expect(BigInt(vwapAfter.metrics.executedQtyAtomic)).toBeGreaterThan(0n);
 
-    const iceberg = volumeService.createBot(
+    const iceberg = await volumeService.createBot(
       baseConfig({
         strategy: 'ICEBERG',
         executionMode: 'LIVE',

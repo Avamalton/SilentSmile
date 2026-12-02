@@ -68,21 +68,23 @@ describe('SILENT SMILE Chart Datafeed & Backend OHLCV Integrity', () => {
     await engineManager.initialize();
 
     const now = Date.now();
-    dbMgr.execute(
-      `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
-       VALUES (?, ?, 'h', 'trader', 'active', 2, ?, ?)`,
+    await dbMgr.execute(
+      `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+       VALUES (?, ?, 'h', 'trader', 'active', 2, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [makerId, 'maker_chart@silentsmile.io', now, now]
     );
-    dbMgr.execute(
-      `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
-       VALUES (?, ?, 'h', 'trader', 'active', 2, ?, ?)`,
+    await dbMgr.execute(
+      `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+       VALUES (?, ?, 'h', 'trader', 'active', 2, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [takerId, 'taker_chart@silentsmile.io', now, now]
     );
 
-    ledger.deposit(makerId, 'BTC', 5 * 100_000_000, 'dep_c_btc_m', 'Test capital');
-    ledger.deposit(makerId, 'ETH', 20 * 1_000_000, 'dep_c_eth_m', 'Test capital');
-    ledger.deposit(takerId, 'IDR', 10_000_000_000, 'dep_c_idr_t', 'Test capital');
-    ledger.deposit(takerId, 'BTC', 2 * 100_000_000, 'dep_c_btc_t', 'Test capital');
+    await ledger.deposit(makerId, 'BTC', 5 * 100_000_000, 'dep_c_btc_m', 'Test capital');
+    await ledger.deposit(makerId, 'ETH', 20 * 1_000_000, 'dep_c_eth_m', 'Test capital');
+    await ledger.deposit(takerId, 'IDR', 10_000_000_000, 'dep_c_idr_t', 'Test capital');
+    await ledger.deposit(takerId, 'BTC', 2 * 100_000_000, 'dep_c_btc_t', 'Test capital');
   });
 
   function createBackendBackedDatafeed(socketsOut?: MockDatafeedSocket[]) {
@@ -91,7 +93,7 @@ describe('SILENT SMILE Chart Datafeed & Backend OHLCV Integrity', () => {
       const parsed = new URL(urlStr, 'http://localhost:3000');
 
       if (parsed.pathname === '/api/market/pairs') {
-        const pairs = dbMgr.query('SELECT * FROM market_pairs WHERE is_active = 1');
+        const pairs = await dbMgr.query('SELECT * FROM market_pairs WHERE is_active = 1');
         return new Response(
           JSON.stringify({
             success: true,
@@ -112,7 +114,7 @@ describe('SILENT SMILE Chart Datafeed & Backend OHLCV Integrity', () => {
         const countBack = parsed.searchParams.get('countBack');
         const limit = parsed.searchParams.get('limit');
 
-        const result = engineManager.getFormattedCandles(pairId, interval, {
+        const result = await engineManager.getFormattedCandles(pairId, interval, {
           fromSec: from !== null ? Number(from) : undefined,
           toSec: to !== null ? Number(to) : undefined,
           countBack: countBack !== null ? Number(countBack) : undefined,
@@ -336,17 +338,17 @@ describe('SILENT SMILE Chart Datafeed & Backend OHLCV Integrity', () => {
       const ordBuy = `ord_p_b_${i}`;
       const ordSell = `ord_p_s_${i}`;
       const ts = baseMs + i * stepMs + 5000;
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO orders (id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
          VALUES (?, ?, 'BTC/IDR', 'BUY', 'LIMIT', ?, 10000000, 10000000, 0, 'FILLED', ?, ?)`,
         [ordBuy, takerId, 1400000000 + i * 1000000, ts, ts]
       );
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO orders (id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
          VALUES (?, ?, 'BTC/IDR', 'SELL', 'LIMIT', ?, 10000000, 10000000, 0, 'FILLED', ?, ?)`,
         [ordSell, makerId, 1400000000 + i * 1000000, ts, ts]
       );
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
          VALUES (?, 'BTC/IDR', ?, 10000000, 140000000, 'BUY', ?, ?, ?, ?, 0, 0, ?)`,
         [`trd_hist_${i}`, 1400000000 + i * 1000000, ordSell, ordBuy, makerId, takerId, ts]
@@ -455,17 +457,17 @@ describe('SILENT SMILE Chart Datafeed & Backend OHLCV Integrity', () => {
 
     // Trade in historical bucket 1
     const t1Ts = bucket1 * 1000 + 2000;
-    dbMgr.execute(
+    await dbMgr.execute(
       `INSERT INTO orders (id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
        VALUES ('ob1', ?, 'BTC/IDR', 'BUY', 'LIMIT', 1400000000, 10000000, 10000000, 0, 'FILLED', ?, ?)`,
       [takerId, t1Ts, t1Ts]
     );
-    dbMgr.execute(
+    await dbMgr.execute(
       `INSERT INTO orders (id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
        VALUES ('os1', ?, 'BTC/IDR', 'SELL', 'LIMIT', 1400000000, 10000000, 10000000, 0, 'FILLED', ?, ?)`,
       [makerId, t1Ts, t1Ts]
     );
-    dbMgr.execute(
+    await dbMgr.execute(
       `INSERT INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
        VALUES ('trd_b1', 'BTC/IDR', 1400000000, 10000000, 140000000, 'BUY', 'os1', 'ob1', ?, ?, 0, 0, ?)`,
       [makerId, takerId, t1Ts]

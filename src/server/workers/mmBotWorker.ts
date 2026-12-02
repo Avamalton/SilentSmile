@@ -68,20 +68,22 @@ export class MMBotWorker {
 
   public async executeSingleBot(botId: string): Promise<void> {
     if (this.isDraining) return;
-    const row = this.dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [botId]);
+    const row = await this.dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [botId], 'worker');
     if (!row) return;
     const bot = this.hydrateBot(row);
     if (bot.status !== 'RUNNING' || bot.riskProfile?.killSwitchActive) {
       const normalizedPair = bot.targetMarketSymbol.replace('_', '/');
-      const pairRow = this.dbMgr.queryOne<any>(
-        'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+      const pairRow = await this.dbMgr.queryOne<any>(
+        "SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol],
+        'worker'
       );
       if (pairRow) {
         await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           'UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?',
-          [Date.now(), bot.id]
+          [Date.now(), bot.id],
+          'worker'
         );
       }
       return;
@@ -97,7 +99,7 @@ export class MMBotWorker {
     if (!this.isRunning) return;
 
     // Load all configured bots so we can run RUNNING ones and purge stopped/paused ones if needed
-    const allRows = this.dbMgr.query<any>('SELECT * FROM mm_bots');
+    const allRows = await this.dbMgr.query<any>('SELECT * FROM mm_bots', [], 'worker');
     if (!allRows || allRows.length === 0) return;
 
     for (const row of allRows) {
@@ -107,15 +109,17 @@ export class MMBotWorker {
           // If bot is not running anymore but still tracked as having active orders, purge them cleanly
           if (this.botActiveOrderIds.has(bot.id) || (bot.activeOpenOrdersCount || 0) > 0) {
             const normalizedPair = bot.targetMarketSymbol.replace('_', '/');
-            const pairRow = this.dbMgr.queryOne<any>(
-              'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-              [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+            const pairRow = await this.dbMgr.queryOne<any>(
+              "SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+              [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol],
+              'worker'
             );
             if (pairRow) {
               await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
-              this.dbMgr.execute(
+              await this.dbMgr.execute(
                 'UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?',
-                [Date.now(), bot.id]
+                [Date.now(), bot.id],
+                'worker'
               );
             }
           }
@@ -126,9 +130,10 @@ export class MMBotWorker {
       } catch (err: any) {
         console.error(`[MMBotWorker] Error processing bot ${row.id}:`, err);
         try {
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             'UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?',
-            [err?.message || 'Worker execution error', Date.now(), row.id]
+            [err?.message || 'Worker execution error', Date.now(), row.id],
+            'worker'
           );
         } catch {}
       }
@@ -157,22 +162,22 @@ export class MMBotWorker {
       depthConfig: parseJson(row.depth_config_json || row.depth_config),
       riskProfile: parseJson(row.risk_profile_json || row.risk_profile),
       status: row.status,
-      dryRun: Boolean(row.dry_run),
-      minRepriceIntervalMs: row.min_reprice_interval_ms ?? 2000,
-      minPriceChangeBps: row.min_price_change_bps ?? 10,
-      targetSpreadBps: row.target_spread_bps ?? 20,
-      activeOpenOrdersCount: row.active_open_orders_count ?? row.active_orders_count ?? 0,
-      totalBidExposure: row.total_bid_exposure ?? 0,
-      totalAskExposure: row.total_ask_exposure ?? 0,
-      currentBaseInventory: row.current_base_inventory ?? row.current_inventory_base ?? 0,
-      currentQuoteInventory: row.current_quote_inventory ?? row.current_inventory_quote ?? 0,
-      realizedPnl: row.realized_pnl ?? 0,
-      unrealizedPnl: row.unrealized_pnl ?? 0,
-      dailyTurnover: row.daily_turnover ?? 0,
-      version: row.version || 1,
+      dryRun: Boolean(Number(row.dry_run)),
+      minRepriceIntervalMs: Number(row.min_reprice_interval_ms ?? 2000),
+      minPriceChangeBps: Number(row.min_price_change_bps ?? 10),
+      targetSpreadBps: Number(row.target_spread_bps ?? 20),
+      activeOpenOrdersCount: Number(row.active_open_orders_count ?? row.active_orders_count ?? 0),
+      totalBidExposure: Number(row.total_bid_exposure ?? 0),
+      totalAskExposure: Number(row.total_ask_exposure ?? 0),
+      currentBaseInventory: Number(row.current_base_inventory ?? row.current_inventory_base ?? 0),
+      currentQuoteInventory: Number(row.current_quote_inventory ?? row.current_inventory_quote ?? 0),
+      realizedPnl: Number(row.realized_pnl ?? 0),
+      unrealizedPnl: Number(row.unrealized_pnl ?? 0),
+      dailyTurnover: Number(row.daily_turnover ?? 0),
+      version: Number(row.version || 1),
       createdBy: row.created_by || 'admin',
-      createdAt: row.created_at || Date.now(),
-      updatedAt: row.updated_at || Date.now(),
+      createdAt: Number(row.created_at || Date.now()),
+      updatedAt: Number(row.updated_at || Date.now()),
     };
   }
 
@@ -197,23 +202,26 @@ export class MMBotWorker {
     const refAgg = this.priceAggregator.getAggregatedPrice(refSymbol);
     const refCurrent = resolveReferencePriceFromAggregate(refAgg, refProvider);
     if (!refAgg || refCurrent <= 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         'UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?',
-        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id]
+        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id],
+        'worker'
       );
       return;
     }
 
     // Get Pair configuration from database
     const targetSymbolNormalized = bot.targetMarketSymbol.replace('_', '/');
-    const pairRow = this.dbMgr.queryOne<any>(
-      'SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-      [bot.targetMarketSymbol, targetSymbolNormalized, bot.targetMarketSymbol]
+    const pairRow = await this.dbMgr.queryOne<any>(
+      "SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+      [bot.targetMarketSymbol, targetSymbolNormalized, bot.targetMarketSymbol],
+      'worker'
     );
-    if (!pairRow || !pairRow.is_active) {
-      this.dbMgr.execute(
+    if (!pairRow || !Number(pairRow.is_active)) {
+      await this.dbMgr.execute(
         'UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?',
-        [`Market pair ${bot.targetMarketSymbol} inactive or missing`, now, bot.id]
+        [`Market pair ${bot.targetMarketSymbol} inactive or missing`, now, bot.id],
+        'worker'
       );
       return;
     }
@@ -228,8 +236,8 @@ export class MMBotWorker {
     // Check balances (atomic -> human units)
     const basePrec = pairRow.base_precision !== undefined && pairRow.base_precision !== null ? Number(pairRow.base_precision) : 8;
     const quotePrec = pairRow.quote_precision !== undefined && pairRow.quote_precision !== null ? Number(pairRow.quote_precision) : 0;
-    const baseBalRec = this.ledger.getBalance(bot.accountId, pairRow.base_asset);
-    const quoteBalRec = this.ledger.getBalance(bot.accountId, pairRow.quote_asset);
+    const baseBalRec = await this.ledger.getBalance(bot.accountId, pairRow.base_asset);
+    const quoteBalRec = await this.ledger.getBalance(bot.accountId, pairRow.quote_asset);
     let remainingBaseBalance = (baseBalRec?.available || 0) / Math.pow(10, basePrec);
     let remainingQuoteBalance = (quoteBalRec?.available || 0) / Math.pow(10, quotePrec);
 
@@ -239,7 +247,7 @@ export class MMBotWorker {
       bot,
       refCurrent,
       fxRateIdr: fxRate.usdtIdrRate || 16250,
-      pairLastPrice: pairRow.last_price || 1000000000,
+      pairLastPrice: Number(pairRow.last_price) || 1000000000,
       amountDecimals: basePrec,
       priceDecimals: quotePrec,
       deterministic: false,
@@ -253,9 +261,10 @@ export class MMBotWorker {
 
     if (bot.dryRun) {
       // Dry-run mode simulates metrics without submitting orders to MatchingEngine
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         'UPDATE mm_bots SET last_repriced_at = ?, error_message = ?, updated_at = ? WHERE id = ?',
-        [now, lastError, now, bot.id]
+        [now, lastError, now, bot.id],
+        'worker'
       );
       return;
     }
@@ -271,7 +280,7 @@ export class MMBotWorker {
       }
 
       const atomicAmount = Math.round(bidLevel.quantity * Math.pow(10, basePrec));
-      if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+      if (atomicAmount < (Number(pairRow.min_order_size) || 1)) continue;
 
       try {
         const orderResult = await this.engineManager.submitOrder(pairRow.id, {
@@ -300,7 +309,7 @@ export class MMBotWorker {
       }
 
       const atomicAmount = Math.round(askLevel.quantity * Math.pow(10, basePrec));
-      if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+      if (atomicAmount < (Number(pairRow.min_order_size) || 1)) continue;
 
       try {
         const orderResult = await this.engineManager.submitOrder(pairRow.id, {
@@ -332,13 +341,14 @@ export class MMBotWorker {
       activeSet.add(oid);
     }
 
-    const activeRow = this.dbMgr.queryOne<{ cnt: number }>(
+    const activeRow = await this.dbMgr.queryOne<{ cnt: number }>(
       "SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
-      [bot.accountId, pairRow.id]
+      [bot.accountId, pairRow.id],
+      'worker'
     );
 
     // Update bot operational metrics in database
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE mm_bots
        SET active_open_orders_count = ?,
            total_bid_exposure = ?,
@@ -350,7 +360,7 @@ export class MMBotWorker {
            updated_at = ?
        WHERE id = ?`,
       [
-        activeRow ? activeRow.cnt : activeSet.size,
+        activeRow ? Number(activeRow.cnt) : activeSet.size,
         Math.round(totalBidPlacedValue),
         Math.round(totalAskPlacedValue),
         remainingBaseBalance,
@@ -359,14 +369,16 @@ export class MMBotWorker {
         lastError,
         now,
         bot.id,
-      ]
+      ],
+      'worker'
     );
   }
 
   private async cancelExistingBotOrders(botId: string, userId: string, pairId: string): Promise<number> {
-    const existingOrders = this.dbMgr.query<any>(
+    const existingOrders = await this.dbMgr.query<any>(
       "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
-      [userId, pairId]
+      [userId, pairId],
+      'worker'
     );
 
     let cancelled = 0;

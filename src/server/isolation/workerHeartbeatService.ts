@@ -28,7 +28,7 @@ export interface WorkerHeartbeatView extends WorkerHeartbeatRow {
 
 /**
  * Tracks isolated process liveness, CPU usage, memory consumption,
- * event-loop lag, and active job saturation across all 5 runtime roles.
+ * event-loop lag, and active job saturation using the isolated worker pool lane.
  */
 export class WorkerHeartbeatService {
   private dbMgr: DatabaseManager;
@@ -39,15 +39,30 @@ export class WorkerHeartbeatService {
     this.staleThresholdMs = staleThresholdMs;
   }
 
-  public upsertHeartbeat(input: HeartbeatInput): void {
+  public async upsertHeartbeat(input: HeartbeatInput): Promise<void> {
     const now = input.nowMs ?? Date.now();
-    this.dbMgr.execute(
-      `INSERT OR REPLACE INTO worker_heartbeats (
+    await this.dbMgr.execute(
+      `INSERT INTO worker_heartbeats (
         worker_id, service_role, pid, hostname, status,
         cpu_pct, event_loop_lag_ms, event_loop_lag_p99_ms,
         memory_rss_mb, heap_used_mb, active_jobs, concurrency_limit,
         last_heartbeat_at, started_at, meta_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (worker_id) DO UPDATE SET
+        service_role = EXCLUDED.service_role,
+        pid = EXCLUDED.pid,
+        hostname = EXCLUDED.hostname,
+        status = EXCLUDED.status,
+        cpu_pct = EXCLUDED.cpu_pct,
+        event_loop_lag_ms = EXCLUDED.event_loop_lag_ms,
+        event_loop_lag_p99_ms = EXCLUDED.event_loop_lag_p99_ms,
+        memory_rss_mb = EXCLUDED.memory_rss_mb,
+        heap_used_mb = EXCLUDED.heap_used_mb,
+        active_jobs = EXCLUDED.active_jobs,
+        concurrency_limit = EXCLUDED.concurrency_limit,
+        last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+        started_at = EXCLUDED.started_at,
+        meta_json = EXCLUDED.meta_json`,
       [
         input.workerId,
         input.serviceRole,
@@ -64,20 +79,24 @@ export class WorkerHeartbeatService {
         now,
         input.startedAt,
         input.meta ? JSON.stringify(input.meta) : null,
-      ]
+      ],
+      'worker'
     );
   }
 
-  public markStopped(workerId: string, nowMs: number = Date.now()): void {
-    this.dbMgr.execute(
+  public async markStopped(workerId: string, nowMs: number = Date.now()): Promise<void> {
+    await this.dbMgr.execute(
       `UPDATE worker_heartbeats SET status = 'STOPPED', active_jobs = 0, last_heartbeat_at = ? WHERE worker_id = ?`,
-      [nowMs, workerId]
+      [nowMs, workerId],
+      'worker'
     );
   }
 
-  public listHeartbeats(nowMs: number = Date.now()): WorkerHeartbeatView[] {
-    const rows = this.dbMgr.query<WorkerHeartbeatRow>(
-      'SELECT * FROM worker_heartbeats ORDER BY service_role ASC, last_heartbeat_at DESC'
+  public async listHeartbeats(nowMs: number = Date.now()): Promise<WorkerHeartbeatView[]> {
+    const rows = await this.dbMgr.query<WorkerHeartbeatRow>(
+      'SELECT * FROM worker_heartbeats ORDER BY service_role ASC, last_heartbeat_at DESC',
+      [],
+      'worker'
     );
     return rows.map((row) => {
       const ageMs = Math.max(0, nowMs - Number(row.last_heartbeat_at || 0));
@@ -96,17 +115,22 @@ export class WorkerHeartbeatService {
     });
   }
 
-  public pruneStoppedHeartbeats(olderThanMs: number = 3600_000, nowMs: number = Date.now()): number {
+  public async pruneStoppedHeartbeats(
+    olderThanMs: number = 3600_000,
+    nowMs: number = Date.now()
+  ): Promise<number> {
     const cutoff = nowMs - Math.max(60_000, olderThanMs);
-    const cntRow = this.dbMgr.queryOne<{ cnt: number }>(
+    const cntRow = await this.dbMgr.queryOne<{ cnt: number }>(
       "SELECT COUNT(*) as cnt FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
-      [cutoff]
+      [cutoff],
+      'worker'
     );
-    const count = cntRow?.cnt || 0;
+    const count = Number(cntRow?.cnt || 0);
     if (count > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "DELETE FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
-        [cutoff]
+        [cutoff],
+        'worker'
       );
     }
     return count;

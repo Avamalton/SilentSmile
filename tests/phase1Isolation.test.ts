@@ -27,7 +27,7 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
   let outboxService: OutboxService;
 
   beforeEach(async () => {
-    DatabaseManager.resetInstance();
+    await DatabaseManager.resetInstance();
     dbMgr = DatabaseManager.createIsolated(':memory:');
     await dbMgr.initialize();
     await runMigrations(dbMgr);
@@ -45,9 +45,9 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     outboxService = new OutboxService(dbMgr, 3);
   });
 
-  it('1. Enforces strict idempotency & deduplication across worker restarts', () => {
+  it('1. Enforces strict idempotency & deduplication across worker restarts', async () => {
     const t0 = 1_700_000_000_000;
-    const first = jobQueue.enqueueJob(
+    const first = await jobQueue.enqueueJob(
       {
         botId: 'bot_alpha',
         botType: 'MM_BOT_TICK',
@@ -60,7 +60,7 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     expect(first.deduplicated).toBe(false);
 
     // Duplicate enqueue after restart with same idempotencyKey
-    const second = jobQueue.enqueueJob(
+    const second = await jobQueue.enqueueJob(
       {
         botId: 'bot_alpha',
         botType: 'MM_BOT_TICK',
@@ -73,14 +73,14 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     expect(second.deduplicated).toBe(true);
     expect(second.job.id).toBe(first.job.id);
 
-    const stats = jobQueue.getQueueStats(t0 + 250);
+    const stats = await jobQueue.getQueueStats(t0 + 250);
     expect(stats.activeDepth).toBe(1);
     expect(stats.pending).toBe(1);
   });
 
-  it('2. Reclaims stale leased jobs after worker crash so fresh worker resumes cleanly', () => {
+  it('2. Reclaims stale leased jobs after worker crash so fresh worker resumes cleanly', async () => {
     const t0 = 1_700_000_000_000;
-    const { job } = jobQueue.enqueueJob(
+    const { job } = await jobQueue.enqueueJob(
       {
         botId: 'vbot_01',
         botType: 'VOLUME_BOT_TICK',
@@ -92,30 +92,30 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     );
 
     // Worker A claims & marks running with 2000ms lease, then crashes
-    const claimedA = jobQueue.claimNextJobs('worker-A', 1, 2000, undefined, t0);
+    const claimedA = await jobQueue.claimNextJobs('worker-A', 1, 2000, undefined, t0);
     expect(claimedA).toHaveLength(1);
-    expect(jobQueue.markRunning(job.id, 'worker-A', 2000, t0 + 10)).toBe(true);
+    expect(await jobQueue.markRunning(job.id, 'worker-A', 2000, t0 + 10)).toBe(true);
 
     // Before lease expiration, Worker B cannot claim it and reclaim finds nothing
-    expect(jobQueue.claimNextJobs('worker-B', 1, 2000, undefined, t0 + 1000)).toHaveLength(0);
-    expect(jobQueue.reclaimStaleJobs(t0 + 1000)).toEqual({ requeued: 0, deadLettered: 0 });
+    expect(await jobQueue.claimNextJobs('worker-B', 1, 2000, undefined, t0 + 1000)).toHaveLength(0);
+    expect(await jobQueue.reclaimStaleJobs(t0 + 1000)).toEqual({ requeued: 0, deadLettered: 0 });
 
     // After lease expires (>2000ms), maintenance reclaims it back to PENDING
-    const reclaimed = jobQueue.reclaimStaleJobs(t0 + 2500);
+    const reclaimed = await jobQueue.reclaimStaleJobs(t0 + 2500);
     expect(reclaimed).toEqual({ requeued: 1, deadLettered: 0 });
 
-    const claimedB = jobQueue.claimNextJobs('worker-B', 1, 2000, undefined, t0 + 2501);
+    const claimedB = await jobQueue.claimNextJobs('worker-B', 1, 2000, undefined, t0 + 2501);
     expect(claimedB).toHaveLength(1);
     expect(claimedB[0].worker_id).toBe('worker-B');
     expect(claimedB[0].retry_count).toBe(1);
 
-    const completed = jobQueue.completeJob(job.id, 'worker-B', t0 + 2600);
+    const completed = await jobQueue.completeJob(job.id, 'worker-B', t0 + 2600);
     expect(completed?.status).toBe('COMPLETED');
   });
 
-  it('3. Transitions repeatedly failing jobs to DEAD_LETTER and allows admin requeue', () => {
+  it('3. Transitions repeatedly failing jobs to DEAD_LETTER and allows admin requeue', async () => {
     const t0 = 1_700_000_000_000;
-    const { job } = jobQueue.enqueueJob(
+    const { job } = await jobQueue.enqueueJob(
       {
         botId: 'bot_fail',
         botType: 'MM_BOT_TICK',
@@ -127,37 +127,37 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     );
 
     // Attempt 1 -> retry_count=1 -> PENDING with backoff
-    let c = jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0)[0];
-    let afterFail = jobQueue.failJob(c.id, 'w1', 'ERR_1', 100, t0 + 10);
+    let c = (await jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0))[0];
+    let afterFail = await jobQueue.failJob(c.id, 'w1', 'ERR_1', 100, t0 + 10);
     expect(afterFail?.status).toBe('PENDING');
     expect(afterFail?.retry_count).toBe(1);
 
     // Attempt 2 -> retry_count=2 -> PENDING with backoff
-    c = jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0 + 200)[0];
-    afterFail = jobQueue.failJob(c.id, 'w1', 'ERR_2', 100, t0 + 210);
+    c = (await jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0 + 200))[0];
+    afterFail = await jobQueue.failJob(c.id, 'w1', 'ERR_2', 100, t0 + 210);
     expect(afterFail?.status).toBe('PENDING');
     expect(afterFail?.retry_count).toBe(2);
 
     // Attempt 3 -> retry_count=3 > maxRetries(2) -> DEAD_LETTER
-    c = jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0 + 500)[0];
-    afterFail = jobQueue.failJob(c.id, 'w1', 'ERR_3_FATAL', 100, t0 + 510);
+    c = (await jobQueue.claimNextJobs('w1', 1, 2000, undefined, t0 + 500))[0];
+    afterFail = await jobQueue.failJob(c.id, 'w1', 'ERR_3_FATAL', 100, t0 + 510);
     expect(afterFail?.status).toBe('DEAD_LETTER');
     expect(afterFail?.failure_reason).toBe('ERR_3_FATAL');
 
-    const deadList = jobQueue.listDeadLetterJobs(10);
+    const deadList = await jobQueue.listDeadLetterJobs(10);
     expect(deadList).toHaveLength(1);
     expect(deadList[0].id).toBe(job.id);
 
     // Admin requeue resets retries cleanly
-    const requeued = jobQueue.requeueDeadLetterJob(job.id, t0 + 600);
+    const requeued = await jobQueue.requeueDeadLetterJob(job.id, t0 + 600);
     expect(requeued?.status).toBe('PENDING');
     expect(requeued?.retry_count).toBe(0);
   });
 
-  it('4. Enforces bounded queue backpressure under heavy bot burst', () => {
+  it('4. Enforces bounded queue backpressure under heavy bot burst', async () => {
     const t0 = 1_700_000_000_000;
     for (let i = 0; i < 5; i++) {
-      jobQueue.enqueueJob(
+      await jobQueue.enqueueJob(
         {
           botId: `bot_${i}`,
           botType: 'VOLUME_BOT_TICK',
@@ -169,7 +169,7 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     }
 
     // 6th distinct job triggers QueueBackpressureError cleanly
-    expect(() =>
+    await expect(
       jobQueue.enqueueJob(
         {
           botId: 'bot_overflow',
@@ -179,10 +179,10 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
         },
         t0 + 10
       )
-    ).toThrow(QueueBackpressureError);
+    ).rejects.toThrow(QueueBackpressureError);
 
     // Deduplicated idempotent key still succeeds cleanly even at queue cap
-    const dup = jobQueue.enqueueJob(
+    const dup = await jobQueue.enqueueJob(
       {
         botId: 'bot_0',
         botType: 'VOLUME_BOT_TICK',
@@ -194,9 +194,9 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     expect(dup.deduplicated).toBe(true);
   });
 
-  it('5. Releases unfinished claimed jobs cleanly on graceful worker shutdown', () => {
+  it('5. Releases unfinished claimed jobs cleanly on graceful worker shutdown', async () => {
     const t0 = 1_700_000_000_000;
-    const { job } = jobQueue.enqueueJob(
+    const { job } = await jobQueue.enqueueJob(
       {
         botId: 'bot_grace',
         botType: 'MM_BOT_TICK',
@@ -206,10 +206,10 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
       t0
     );
 
-    const claimed = jobQueue.claimNextJobs('botw_shutdown', 1, 15_000, undefined, t0);
+    const claimed = await jobQueue.claimNextJobs('botw_shutdown', 1, 15_000, undefined, t0);
     expect(claimed).toHaveLength(1);
 
-    heartbeatService.upsertHeartbeat({
+    await heartbeatService.upsertHeartbeat({
       workerId: 'botw_shutdown',
       serviceRole: 'bot-worker',
       status: 'HEALTHY',
@@ -224,15 +224,15 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
       nowMs: t0,
     });
 
-    const releasedCount = jobQueue.releaseWorkerJobs('botw_shutdown', t0 + 100);
+    const releasedCount = await jobQueue.releaseWorkerJobs('botw_shutdown', t0 + 100);
     expect(releasedCount).toBe(1);
-    heartbeatService.markStopped('botw_shutdown', t0 + 100);
+    await heartbeatService.markStopped('botw_shutdown', t0 + 100);
 
-    const refreshedJob = jobQueue.getJobById(job.id);
+    const refreshedJob = await jobQueue.getJobById(job.id);
     expect(refreshedJob?.status).toBe('PENDING');
     expect(refreshedJob?.worker_id).toBeNull();
 
-    const workers = heartbeatService.listHeartbeats(t0 + 100);
+    const workers = await heartbeatService.listHeartbeats(t0 + 100);
     expect(workers[0].status).toBe('STOPPED');
   });
 
@@ -297,15 +297,16 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
 
   it('7. Preserves matching engine concurrency, ledger consistency, and event-loop telemetry under load', async () => {
     const now = Date.now();
-    dbMgr.execute(
-      `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+    await dbMgr.execute(
+      `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
        VALUES ('u_maker', 'maker@test.io', 'h', 'market_maker', 'active', 2, ?, ?),
-              ('u_taker', 'taker@test.io', 'h', 'trader', 'active', 2, ?, ?)`,
+              ('u_taker', 'taker@test.io', 'h', 'trader', 'active', 2, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [now, now, now, now]
     );
-    ledger.deposit('u_maker', 'BTC', 100_000_000, 'dep_m_btc');
-    ledger.deposit('u_maker', 'IDR', 5_000_000_000, 'dep_m_idr');
-    ledger.deposit('u_taker', 'IDR', 5_000_000_000, 'dep_t_idr');
+    await ledger.deposit('u_maker', 'BTC', 100_000_000, 'dep_m_btc');
+    await ledger.deposit('u_maker', 'IDR', 5_000_000_000, 'dep_m_idr');
+    await ledger.deposit('u_taker', 'IDR', 5_000_000_000, 'dep_t_idr');
 
     const engine = engineManager.getEngine('BTC/IDR');
     await engine.submitOrder({
@@ -319,7 +320,7 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     // Simulate concurrent taker order + volume bot initialization + metrics telemetry
     const volSvc = new VolumeExecutionV2Service(dbMgr, ledger, engineManager);
     const adminActor: BotActor = { userId: 'u_maker', role: 'market_maker' };
-    const createdBot = volSvc.createBot(
+    const createdBot = await volSvc.createBot(
       {
         botName: 'Concurrency Check Bot',
         pairId: 'BTC/IDR',
@@ -353,7 +354,7 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
 
     expect(takerRes.status).toBe('FILLED');
     // 5,000,000 satoshis minus 15 bps taker fee (7,500) = 4,992,500
-    expect(ledger.getBalance('u_taker', 'BTC').available).toBe(4_992_500);
+    expect((await ledger.getBalance('u_taker', 'BTC')).available).toBe(4_992_500);
 
     // EventLoopMonitor & MetricsCollector expose Phase 1 telemetry cleanly
     const monitor = new EventLoopMonitor(10);
@@ -363,12 +364,12 @@ describe('Phase 1 — Bot Workload Isolation, Queueing, Recovery & Telemetry', (
     monitor.stop();
 
     const metrics = new MetricsCollector(dbMgr, 'exchange-api');
-    const health = metrics.getHealth();
+    const health = await metrics.getHealth();
     expect(health.status).toBe('UP');
     expect(health.eventLoop).toBeDefined();
     expect(health.botQueue).toBeDefined();
 
-    const prom = metrics.getPrometheusMetrics();
+    const prom = await metrics.getPrometheusMetrics();
     expect(prom).toContain('nodejs_eventloop_lag_mean_ms');
     expect(prom).toContain('bot_queue_active_depth');
     expect(prom).toContain('worker_heartbeats_active');

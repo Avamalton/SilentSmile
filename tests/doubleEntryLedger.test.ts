@@ -34,77 +34,77 @@ describe('Double-Entry Ledger & Financial Engine', () => {
     expect(total).toBe(700000000);
   });
 
-  it('processes deposit with immutable double-entry journal and updates available balance', () => {
+  it('processes deposit with immutable double-entry journal and updates available balance', async () => {
     const depositAmount = 100000000; // 100,000,000 IDR
-    const tx = ledger.deposit('usr_alice', 'IDR', depositAmount, 'dep_idem_001', 'Bank VA Deposit');
+    const tx = await ledger.deposit('usr_alice', 'IDR', depositAmount, 'dep_idem_001', 'Bank VA Deposit');
     expect(tx.id).toBeDefined();
 
-    const aliceBalance = ledger.getBalance('usr_alice', 'IDR');
+    const aliceBalance = await ledger.getBalance('usr_alice', 'IDR');
     expect(aliceBalance.available).toBe(depositAmount);
     expect(aliceBalance.total).toBe(depositAmount);
     expect(aliceBalance.lockedOrder).toBe(0);
 
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
     expect(audit.errors).toHaveLength(0);
   });
 
-  it('enforces idempotency: repeated submissions return existing transaction without double-crediting', () => {
+  it('enforces idempotency: repeated submissions return existing transaction without double-crediting', async () => {
     const key = 'idem_key_deposit_repeat';
-    const tx1 = ledger.deposit('usr_bob', 'IDR', 50000000, key, 'First attempt');
-    const tx2 = ledger.deposit('usr_bob', 'IDR', 50000000, key, 'Duplicate attempt');
+    const tx1 = await ledger.deposit('usr_bob', 'IDR', 50000000, key, 'First attempt');
+    const tx2 = await ledger.deposit('usr_bob', 'IDR', 50000000, key, 'Duplicate attempt');
 
     expect(tx1.id).toBe(tx2.id);
 
     // Balance must be credited only once
-    const bobBalance = ledger.getBalance('usr_bob', 'IDR');
+    const bobBalance = await ledger.getBalance('usr_bob', 'IDR');
     expect(bobBalance.available).toBe(50000000);
   });
 
-  it('locks and unlocks order funds atomically', () => {
-    ledger.deposit('usr_trader', 'IDR', 20000000, 'dep_lock_test');
+  it('locks and unlocks order funds atomically', async () => {
+    await ledger.deposit('usr_trader', 'IDR', 20000000, 'dep_lock_test');
 
     // Lock 15,000,000 IDR for an open buy order
-    ledger.lockOrderFunds('usr_trader', 'IDR', 15000000, 'lock_order_1', 'ord_123');
+    await ledger.lockOrderFunds('usr_trader', 'IDR', 15000000, 'lock_order_1', 'ord_123');
 
-    let bal = ledger.getBalance('usr_trader', 'IDR');
+    let bal = await ledger.getBalance('usr_trader', 'IDR');
     expect(bal.available).toBe(5000000);
     expect(bal.lockedOrder).toBe(15000000);
     expect(bal.total).toBe(20000000);
 
     // Order cancelled: unlock remaining 15,000,000 IDR
-    ledger.unlockOrderFunds('usr_trader', 'IDR', 15000000, 'unlock_order_1', 'Cancelled order');
+    await ledger.unlockOrderFunds('usr_trader', 'IDR', 15000000, 'unlock_order_1', 'Cancelled order');
 
-    bal = ledger.getBalance('usr_trader', 'IDR');
+    bal = await ledger.getBalance('usr_trader', 'IDR');
     expect(bal.available).toBe(20000000);
     expect(bal.lockedOrder).toBe(0);
     expect(bal.total).toBe(20000000);
 
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
   });
 
-  it('prevents user balances from going negative', () => {
-    expect(() => {
-      ledger.lockOrderFunds('usr_broke', 'IDR', 1000000, 'lock_fail', 'ord_fail');
-    }).toThrow(/insufficient balance/i);
+  it('prevents user balances from going negative', async () => {
+    await expect(
+      ledger.lockOrderFunds('usr_broke', 'IDR', 1000000, 'lock_fail', 'ord_fail')
+    ).rejects.toThrow(/insufficient balance/i);
   });
 
-  it('executes atomic trade settlement with maker & taker fee splits to fee vault', () => {
+  it('executes atomic trade settlement with maker & taker fee splits to fee vault', async () => {
     // Setup initial state:
     // Buyer has 1,500,000,000 IDR deposited and locks 1,400,000,000 IDR for BTC purchase
     // Seller has 1.0 BTC (100,000,000 sats) deposited and locks 100,000,000 sats
-    ledger.deposit('usr_buyer', 'IDR', 1500000000, 'dep_buyer_idr');
-    ledger.lockOrderFunds('usr_buyer', 'IDR', 1400000000, 'lock_buyer_idr', 'ord_b1');
+    await ledger.deposit('usr_buyer', 'IDR', 1500000000, 'dep_buyer_idr');
+    await ledger.lockOrderFunds('usr_buyer', 'IDR', 1400000000, 'lock_buyer_idr', 'ord_b1');
 
-    ledger.deposit('usr_seller', 'BTC', 100000000, 'dep_seller_btc');
-    ledger.lockOrderFunds('usr_seller', 'BTC', 100000000, 'lock_seller_btc', 'ord_s1');
+    await ledger.deposit('usr_seller', 'BTC', 100000000, 'dep_seller_btc');
+    await ledger.lockOrderFunds('usr_seller', 'BTC', 100000000, 'lock_seller_btc', 'ord_s1');
 
     // Execute trade settlement:
     // Amount = 1.0 BTC (100,000,000 sats), Price = 1,400,000,000 IDR, QuoteTotal = 1,400,000,000 IDR
     // Buyer fee: 15 bps (0.15% = 150,000 sats from BTC)
     // Seller fee: 10 bps (0.10% = 1,400,000 IDR from quote IDR)
-    const tx = ledger.settleTrade({
+    const tx = await ledger.settleTrade({
       pairId: 'BTC/IDR',
       baseAsset: 'BTC',
       quoteAsset: 'IDR',
@@ -126,58 +126,58 @@ describe('Double-Entry Ledger & Financial Engine', () => {
     // Verify Buyer Balances:
     // Spent 1,400,000,000 IDR from locked
     // Received 100,000,000 - 150,000 = 99,850,000 sats BTC
-    const buyerBtc = ledger.getBalance('usr_buyer', 'BTC');
+    const buyerBtc = await ledger.getBalance('usr_buyer', 'BTC');
     expect(buyerBtc.available).toBe(99850000);
 
-    const buyerIdr = ledger.getBalance('usr_buyer', 'IDR');
+    const buyerIdr = await ledger.getBalance('usr_buyer', 'IDR');
     expect(buyerIdr.available).toBe(100000000);
     expect(buyerIdr.lockedOrder).toBe(0);
 
     // Verify Seller Balances:
     // Delivered 100,000,000 sats BTC from locked
     // Received 1,400,000,000 - 1,400,000 = 1,398,600,000 IDR
-    const sellerBtc = ledger.getBalance('usr_seller', 'BTC');
+    const sellerBtc = await ledger.getBalance('usr_seller', 'BTC');
     expect(sellerBtc.lockedOrder).toBe(0);
     expect(sellerBtc.available).toBe(0);
 
-    const sellerIdr = ledger.getBalance('usr_seller', 'IDR');
+    const sellerIdr = await ledger.getBalance('usr_seller', 'IDR');
     expect(sellerIdr.available).toBe(1398600000);
 
     // Verify Fee Vault:
     // Received 150,000 sats BTC and 1,400,000 IDR
-    const vaultBtc = ledger.getBalance('sys_fee_vault', 'BTC');
+    const vaultBtc = await ledger.getBalance('sys_fee_vault', 'BTC');
     expect(vaultBtc.available).toBe(150000);
 
-    const vaultIdr = ledger.getBalance('sys_fee_vault', 'IDR');
+    const vaultIdr = await ledger.getBalance('sys_fee_vault', 'IDR');
     expect(vaultIdr.available).toBe(1400000);
 
     // Complete audit: all entries and accounts must balance to 0
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
     expect(audit.errors).toHaveLength(0);
   });
 
-  it('handles withdrawal reservation, fee splitting on execution, and cancellation', () => {
-    ledger.deposit('usr_wtd', 'IDR', 50000000, 'dep_wtd_init');
+  it('handles withdrawal reservation, fee splitting on execution, and cancellation', async () => {
+    await ledger.deposit('usr_wtd', 'IDR', 50000000, 'dep_wtd_init');
 
     // 1. Reserve 20,000,000 IDR for withdrawal
-    ledger.lockWithdrawalFunds('usr_wtd', 'IDR', 20000000, 'wtd_lock_01', 'wtd_rec_01');
+    await ledger.lockWithdrawalFunds('usr_wtd', 'IDR', 20000000, 'wtd_lock_01', 'wtd_rec_01');
 
-    let bal = ledger.getBalance('usr_wtd', 'IDR');
+    let bal = await ledger.getBalance('usr_wtd', 'IDR');
     expect(bal.available).toBe(30000000);
     expect(bal.lockedWithdraw).toBe(20000000);
 
     // 2. Execute withdrawal with 25,000 IDR fixed network/gateway fee
-    ledger.executeWithdrawal('usr_wtd', 'IDR', 20000000, 25000, 'wtd_exec_01', 'wtd_rec_01');
+    await ledger.executeWithdrawal('usr_wtd', 'IDR', 20000000, 25000, 'wtd_exec_01', 'wtd_rec_01');
 
-    bal = ledger.getBalance('usr_wtd', 'IDR');
+    bal = await ledger.getBalance('usr_wtd', 'IDR');
     expect(bal.available).toBe(30000000);
     expect(bal.lockedWithdraw).toBe(0);
 
-    const vault = ledger.getBalance('sys_fee_vault', 'IDR');
+    const vault = await ledger.getBalance('sys_fee_vault', 'IDR');
     expect(vault.available).toBe(25000);
 
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
   });
 });

@@ -97,10 +97,15 @@ export class EngineManager {
 
     if (this.broadcastHandler) {
       this.broadcastHandler(`trade:${trade.pairId}`, trade);
-      this.broadcastHandler(`ticker:${trade.pairId}`, this.getTicker(trade.pairId));
       if (engine) {
         this.broadcastHandler(`depth:${trade.pairId}`, engine.getDepth(25));
       }
+      const handler = this.broadcastHandler;
+      void this.getTicker(trade.pairId)
+        .then((ticker) => {
+          handler(`ticker:${trade.pairId}`, ticker);
+        })
+        .catch(() => {});
 
       if (formattedByInterval) {
         for (const interval of KLINE_INTERVALS) {
@@ -121,18 +126,18 @@ export class EngineManager {
   }
 
   public async initialize(): Promise<void> {
-    const pairs = this.dbMgr.query<any>('SELECT * FROM market_pairs');
+    const pairs = await this.dbMgr.query<any>('SELECT * FROM market_pairs');
     for (const p of pairs) {
       const config: MarketPairConfig = {
         id: p.id,
         baseAsset: p.base_asset,
         quoteAsset: p.quote_asset,
-        basePrecision: p.base_precision,
-        quotePrecision: p.quote_precision,
-        minOrderSize: p.min_order_size,
-        makerFeeBps: p.maker_fee_bps,
-        takerFeeBps: p.taker_fee_bps,
-        isActive: p.is_active,
+        basePrecision: Number(p.base_precision),
+        quotePrecision: Number(p.quote_precision),
+        minOrderSize: Number(p.min_order_size),
+        makerFeeBps: Number(p.maker_fee_bps),
+        takerFeeBps: Number(p.taker_fee_bps),
+        isActive: Number(p.is_active),
         tradingStatus: p.trading_status || 'OPEN',
       };
 
@@ -144,8 +149,7 @@ export class EngineManager {
       this.pairConfigs.set(config.id, config);
     }
 
-    // Seed recent trades into Kline aggregator (ordered chronologically with trade IDs for dedupe)
-    const recentTrades = this.dbMgr.query<any>(
+    const recentTrades = await this.dbMgr.query<any>(
       'SELECT id, pair_id, price, amount, total, timestamp FROM trades ORDER BY timestamp ASC LIMIT 10000'
     );
     this.klineAggregator.seedFromTrades(recentTrades);
@@ -183,7 +187,7 @@ export class EngineManager {
               : existingCfg.tradingStatus;
         existingCfg.isActive = nextActive;
         existingCfg.tradingStatus = nextStatus;
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           'UPDATE market_pairs SET is_active = ?, trading_status = ? WHERE id = ?',
           [nextActive, nextStatus, existingCfg.id]
         );
@@ -208,11 +212,13 @@ export class EngineManager {
       ? Number(pairInput.takerFeeBps)
       : 15;
     const isActive = pairInput.isActive === false || pairInput.isActive === 0 ? 0 : 1;
-    const tradingStatus: 'OPEN' | 'HALTED' = pairInput.tradingStatus === 'HALTED' ? 'HALTED' : 'OPEN';
+    const tradingStatus: 'OPEN' | 'HALTED' =
+      pairInput.tradingStatus === 'HALTED' ? 'HALTED' : 'OPEN';
 
-    this.dbMgr.execute(
-      `INSERT OR IGNORE INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await this.dbMgr.execute(
+      `INSERT INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         normalizedId,
         baseAsset,
@@ -249,10 +255,6 @@ export class EngineManager {
     return config;
   }
 
-  /**
-   * Persists a real executed matching-engine trade (in human price/amount units) into SQLite `trades`,
-   * aggregates it across all Kline intervals using exact integer/BigInt arithmetic, and broadcasts via WS.
-   */
   public async recordExecutedTrade(input: {
     id: string;
     pairId: string;
@@ -289,8 +291,13 @@ export class EngineManager {
       ...(input.pairMeta || {}),
     });
 
-    const tradeId = String(input.id || `trd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-    const existingRow = this.dbMgr.queryOne<{ id: string }>('SELECT id FROM trades WHERE id = ?', [tradeId]);
+    const tradeId = String(
+      input.id || `trd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    );
+    const existingRow = await this.dbMgr.queryOne<{ id: string }>(
+      'SELECT id FROM trades WHERE id = ?',
+      [tradeId]
+    );
     if (existingRow) {
       return {
         recorded: false,
@@ -305,17 +312,25 @@ export class EngineManager {
 
     const humanPrice = Number(input.price);
     const humanAmount = Number(input.amount);
-    if (!Number.isFinite(humanPrice) || humanPrice <= 0 || !Number.isFinite(humanAmount) || humanAmount <= 0) {
+    if (
+      !Number.isFinite(humanPrice) ||
+      humanPrice <= 0 ||
+      !Number.isFinite(humanAmount) ||
+      humanAmount <= 0
+    ) {
       throw new Error(`Invalid trade price/amount for ${cfg.id}`);
     }
 
     const priceInt = Math.max(1, Math.round(humanPrice * quoteScale));
     const amountInt = Math.max(1, Math.round(humanAmount * baseScale));
-    const humanTotal = input.total !== undefined && Number.isFinite(Number(input.total))
-      ? Number(input.total)
-      : humanPrice * humanAmount;
+    const humanTotal =
+      input.total !== undefined && Number.isFinite(Number(input.total))
+        ? Number(input.total)
+        : humanPrice * humanAmount;
     const totalInt = Math.max(1, Math.round(humanTotal * quoteScale));
-    const tsMs = Number.isFinite(Number(input.timestamp)) ? Math.floor(Number(input.timestamp)) : Date.now();
+    const tsMs = Number.isFinite(Number(input.timestamp))
+      ? Math.floor(Number(input.timestamp))
+      : Date.now();
     const normSide = String(input.side || 'buy').toLowerCase() === 'sell' ? 'SELL' : 'BUY';
 
     const makerOrderId = String(input.makerOrderId || `ord_m_${tradeId}`);
@@ -325,9 +340,10 @@ export class EngineManager {
     const makerFee = Math.max(0, Math.round(Number(input.makerFee || 0) * quoteScale));
     const takerFee = Math.max(0, Math.round(Number(input.takerFee || 0) * quoteScale));
 
-    this.dbMgr.execute(
-      `INSERT OR IGNORE INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await this.dbMgr.execute(
+      `INSERT INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         tradeId,
         cfg.id,
@@ -424,7 +440,7 @@ export class EngineManager {
     return engine.getDepth(levels);
   }
 
-  public getRecentTrades(pairId: string, limit: number = 50): EngineTradeRecord[] {
+  public async getRecentTrades(pairId: string, limit: number = 50): Promise<EngineTradeRecord[]> {
     const resolved = this.resolvePairId(pairId) || pairId;
     return this.dbMgr.query<EngineTradeRecord>(
       'SELECT * FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT ?',
@@ -432,20 +448,20 @@ export class EngineManager {
     );
   }
 
-  public getCandles(pairId: string, interval: KlineInterval = '1m', limit: number = 300): CandleBar[] {
+  public getCandles(
+    pairId: string,
+    interval: KlineInterval = '1m',
+    limit: number = 300
+  ): CandleBar[] {
     const resolved = this.resolvePairId(pairId) || pairId;
     return this.klineAggregator.getCandles(resolved, interval, limit);
   }
 
-  /**
-   * Returns precision-formatted OHLCV candles in Unix seconds directly from SQLite trades
-   * with full historical range pagination (from/to/countBack/limit) and zero floating-point math.
-   */
-  public getFormattedCandles(
+  public async getFormattedCandles(
     pairId: string,
     interval: KlineInterval = '1m',
     options: CandleQueryOptions = {}
-  ): {
+  ): Promise<{
     pairId: string;
     interval: KlineInterval;
     basePrecision: number;
@@ -453,13 +469,12 @@ export class EngineManager {
     candles: FormattedCandleBar[];
     noData: boolean;
     nextTime?: number;
-  } {
+  }> {
     const cfg = this.getPairConfig(pairId);
     const resolvedId = cfg.id;
     const stepSec = INTERVAL_SECONDS[interval];
     const limit = Math.min(1000, Math.max(1, options.countBack || options.limit || 300));
 
-    // When explicit fromSec/toSec range is supplied, query SQLite directly aligned to bucket boundaries
     if (options.fromSec !== undefined || options.toSec !== undefined) {
       const fromBucketSec =
         options.fromSec !== undefined ? Math.floor(options.fromSec / stepSec) * stepSec : 0;
@@ -468,7 +483,7 @@ export class EngineManager {
           ? Math.floor(options.toSec / stepSec) * stepSec + stepSec - 1
           : Math.floor(Date.now() / 1000) + stepSec;
 
-      const rows = this.dbMgr.query<any>(
+      const rows = await this.dbMgr.query<any>(
         `SELECT id, pair_id, price, amount, total, timestamp
          FROM trades
          WHERE pair_id = ? AND timestamp >= ? AND timestamp <= ?
@@ -496,12 +511,12 @@ export class EngineManager {
 
       let nextTime: number | undefined;
       if (formatted.length === 0 && options.fromSec !== undefined) {
-        const olderTrade = this.dbMgr.queryOne<{ timestamp: number }>(
+        const olderTrade = await this.dbMgr.queryOne<{ timestamp: number }>(
           'SELECT timestamp FROM trades WHERE pair_id = ? AND timestamp < ? ORDER BY timestamp DESC LIMIT 1',
           [resolvedId, fromBucketSec * 1000]
         );
         if (olderTrade) {
-          nextTime = KlineAggregator.getBucketSec(olderTrade.timestamp, interval);
+          nextTime = KlineAggregator.getBucketSec(Number(olderTrade.timestamp), interval);
         }
       }
 
@@ -516,10 +531,9 @@ export class EngineManager {
       };
     }
 
-    // Default latest window: use in-memory aggregator (already seeded from DB) or query DB if empty
     let rawBars = this.klineAggregator.getCandlesRange(resolvedId, interval, options);
     if (rawBars.length === 0) {
-      const dbRows = this.dbMgr.query<any>(
+      const dbRows = await this.dbMgr.query<any>(
         'SELECT id, pair_id, price, amount, total, timestamp FROM trades WHERE pair_id = ? ORDER BY timestamp ASC LIMIT 5000',
         [resolvedId]
       );
@@ -543,21 +557,21 @@ export class EngineManager {
     };
   }
 
-  public getTicker(pairId: string): MarketTicker {
+  public async getTicker(pairId: string): Promise<MarketTicker> {
     const now = Date.now();
     const dayAgo = now - 24 * 60 * 60 * 1000;
 
-    const trades24h = this.dbMgr.query<any>(
+    const trades24h = await this.dbMgr.query<any>(
       'SELECT price, amount, total FROM trades WHERE pair_id = ? AND timestamp >= ? ORDER BY timestamp ASC',
       [pairId, dayAgo]
     );
 
-    const latestTrade = this.dbMgr.queryOne<any>(
+    const latestTrade = await this.dbMgr.queryOne<any>(
       'SELECT price FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT 1',
       [pairId]
     );
 
-    const lastPrice = latestTrade ? latestTrade.price : 0;
+    const lastPrice = latestTrade ? Number(latestTrade.price) : 0;
 
     if (trades24h.length === 0) {
       return {
@@ -573,21 +587,22 @@ export class EngineManager {
       };
     }
 
-    const firstPrice = trades24h[0].price;
+    const firstPrice = Number(trades24h[0].price);
     let high = -Infinity;
     let low = Infinity;
     let volume = 0;
     let quoteVolume = 0;
 
     for (const t of trades24h) {
-      if (t.price > high) high = t.price;
-      if (t.price < low) low = t.price;
-      volume += t.amount;
-      quoteVolume += t.total;
+      const p = Number(t.price);
+      if (p > high) high = p;
+      if (p < low) low = p;
+      volume += Number(t.amount);
+      quoteVolume += Number(t.total);
     }
 
     const change = lastPrice - firstPrice;
-    const changePct = firstPrice > 0 ? ((change / firstPrice) * 100) : 0;
+    const changePct = firstPrice > 0 ? (change / firstPrice) * 100 : 0;
 
     return {
       pairId,
@@ -602,28 +617,30 @@ export class EngineManager {
     };
   }
 
-  public getAllTickers(): MarketTicker[] {
+  public async getAllTickers(): Promise<MarketTicker[]> {
     const tickers: MarketTicker[] = [];
     for (const pairId of this.engines.keys()) {
-      tickers.push(this.getTicker(pairId));
+      tickers.push(await this.getTicker(pairId));
     }
     return tickers;
   }
 
-  public setTradingStatus(pairId: string, status: 'OPEN' | 'HALTED'): void {
+  public async setTradingStatus(pairId: string, status: 'OPEN' | 'HALTED'): Promise<void> {
     const engine = this.getEngine(pairId);
     engine.pairConfig.tradingStatus = status;
-    this.dbMgr.execute('UPDATE market_pairs SET trading_status = ? WHERE id = ?', [status, pairId]);
+    await this.dbMgr.execute('UPDATE market_pairs SET trading_status = ? WHERE id = ?', [
+      status,
+      pairId,
+    ]);
   }
 
-  public updateFees(pairId: string, makerBps: number, takerBps: number): void {
+  public async updateFees(pairId: string, makerBps: number, takerBps: number): Promise<void> {
     const engine = this.getEngine(pairId);
     engine.pairConfig.makerFeeBps = makerBps;
     engine.pairConfig.takerFeeBps = takerBps;
-    this.dbMgr.execute('UPDATE market_pairs SET maker_fee_bps = ?, taker_fee_bps = ? WHERE id = ?', [
-      makerBps,
-      takerBps,
-      pairId,
-    ]);
+    await this.dbMgr.execute(
+      'UPDATE market_pairs SET maker_fee_bps = ?, taker_fee_bps = ? WHERE id = ?',
+      [makerBps, takerBps, pairId]
+    );
   }
 }

@@ -59,7 +59,7 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
   const engineManager = EngineManager.getInstance(dbManager, ledgerService);
   await engineManager.initialize();
 
-  seedDefaultAccounts(dbManager, authService, ledgerService);
+  await seedDefaultAccounts(dbManager, authService, ledgerService);
 
   const jobQueue = new BotJobQueueService(dbManager);
   const heartbeatService = new WorkerHeartbeatService(dbManager);
@@ -121,10 +121,16 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
     }
   });
 
-  app.get('/health', (_req, res) => res.json(metricsCollector.getHealth()));
-  app.get('/metrics', (_req, res) => {
+  app.get('/health', async (_req, res) => {
+    try {
+      res.json(await metricsCollector.getHealth());
+    } catch (err: any) {
+      res.status(500).json({ status: 'DOWN', error: err.message });
+    }
+  });
+  app.get('/metrics', async (_req, res) => {
     res.setHeader('Content-Type', 'text/plain; version=0.0.4');
-    res.send(metricsCollector.getPrometheusMetrics());
+    res.send(await metricsCollector.getPrometheusMetrics());
   });
 
   app.use(
@@ -161,10 +167,10 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
     )
   );
 
-  const pushHeartbeat = (status: 'HEALTHY' | 'STOPPED' = 'HEALTHY') => {
+  const pushHeartbeat = async (status: 'HEALTHY' | 'STOPPED' = 'HEALTHY') => {
     try {
       const t = metricsCollector.getTelemetrySnapshot();
-      heartbeatService.upsertHeartbeat({
+      await heartbeatService.upsertHeartbeat({
         workerId,
         serviceRole: 'trading-engine',
         status,
@@ -179,8 +185,8 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
       });
     } catch {}
   };
-  pushHeartbeat('HEALTHY');
-  const heartbeatTimer = setInterval(() => pushHeartbeat('HEALTHY'), 5000);
+  await pushHeartbeat('HEALTHY');
+  const heartbeatTimer = setInterval(() => void pushHeartbeat('HEALTHY'), 5000);
 
   await new Promise<void>((resolve) => {
     server.listen(PORT, '0.0.0.0', () => resolve());
@@ -191,7 +197,7 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
 
   const stop = async () => {
     clearInterval(heartbeatTimer);
-    heartbeatService.markStopped(workerId);
+    await heartbeatService.markStopped(workerId).catch(() => {});
     marketBridge?.stop();
     for (const ws of internalClients) {
       try {
@@ -199,8 +205,8 @@ export async function startTradingEngine(options?: { port?: number }): Promise<T
       } catch {}
     }
     internalClients.clear();
-    dbManager.saveToFile();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await dbManager.close().catch(() => {});
   };
 
   return { port: actualPort, stop };

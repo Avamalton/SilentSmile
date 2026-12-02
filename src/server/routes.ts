@@ -58,32 +58,40 @@ export function createApiRouter(
   };
 
   // Helper for audit logging
-  const logAudit = (req: Request, action: string, resource: string, payload?: any) => {
+  const logAudit = async (req: Request, action: string, resource: string, payload?: any) => {
     const actorId = req.user?.userId || 'anonymous';
     const ip = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
-    complianceService.logAudit(actorId, action, resource, payload, ip);
+    await complianceService.logAudit(actorId, action, resource, payload, ip);
   };
 
   // ==========================================
   // 1. OBSERVABILITY & SYSTEM
   // ==========================================
-  router.get('/health', (_req: Request, res: Response) => {
-    res.json(metricsCollector.getHealth());
+  router.get('/health', async (_req: Request, res: Response) => {
+    try {
+      res.json(await metricsCollector.getHealth());
+    } catch (err: any) {
+      res.status(500).json({ status: 'error', error: err.message });
+    }
   });
 
-  router.get('/metrics', (_req: Request, res: Response) => {
-    res.setHeader('Content-Type', 'text/plain; version=0.0.4');
-    res.send(metricsCollector.getPrometheusMetrics());
+  router.get('/metrics', async (_req: Request, res: Response) => {
+    try {
+      res.setHeader('Content-Type', 'text/plain; version=0.0.4');
+      res.send(await metricsCollector.getPrometheusMetrics());
+    } catch (err: any) {
+      res.status(500).send(`# error ${err.message}\n`);
+    }
   });
 
   // ==========================================
   // 2. AUTHENTICATION & SESSIONS
   // ==========================================
-  router.post('/auth/register', (req: Request, res: Response) => {
+  router.post('/auth/register', async (req: Request, res: Response) => {
     try {
       const { email, password, role } = req.body;
-      const user = authService.register(email, password, role);
-      logAudit(req, 'USER_REGISTER', `user:${user.id}`, { email });
+      const user = await authService.register(email, password, role);
+      await logAudit(req, 'USER_REGISTER', `user:${user.id}`, { email });
       res.json({ success: true, user });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -100,17 +108,17 @@ export function createApiRouter(
     });
   };
 
-  router.post('/auth/login', (req: Request, res: Response) => {
+  router.post('/auth/login', async (req: Request, res: Response) => {
     try {
       const { email, password, totpCode } = req.body;
       const ip = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || 'Unknown';
 
-      const result = authService.login(email, password, ip, userAgent, totpCode);
+      const result = await authService.login(email, password, ip, userAgent, totpCode);
 
       if (result.accessToken) {
         setAuthTokenCookie(req, res, result.accessToken);
-        logAudit(req, 'USER_LOGIN', `user:${result.user?.id}`, { email, ip });
+        await logAudit(req, 'USER_LOGIN', `user:${result.user?.id}`, { email, ip });
       }
 
       res.json({ success: true, ...result });
@@ -119,16 +127,16 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/login-2fa', (req: Request, res: Response) => {
+  router.post('/auth/login-2fa', async (req: Request, res: Response) => {
     try {
       const { tempToken, totpCode } = req.body;
       const ip = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || 'Unknown';
 
-      const result = authService.complete2FALogin(tempToken, totpCode, ip, userAgent);
+      const result = await authService.complete2FALogin(tempToken, totpCode, ip, userAgent);
       if (result.accessToken) {
         setAuthTokenCookie(req, res, result.accessToken);
-        logAudit(req, 'USER_LOGIN_2FA', `user:${result.user?.id}`, { ip });
+        await logAudit(req, 'USER_LOGIN_2FA', `user:${result.user?.id}`, { ip });
       }
       res.json({ success: true, ...result });
     } catch (err: any) {
@@ -136,13 +144,13 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/refresh', (req: Request, res: Response) => {
+  router.post('/auth/refresh', async (req: Request, res: Response) => {
     try {
       const { refreshToken } = req.body;
       const ip = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || 'Unknown';
 
-      const tokens = authService.refreshTokens(refreshToken, ip, userAgent);
+      const tokens = await authService.refreshTokens(refreshToken, ip, userAgent);
       setAuthTokenCookie(req, res, tokens.accessToken);
       res.json({ success: true, ...tokens });
     } catch (err: any) {
@@ -150,53 +158,61 @@ export function createApiRouter(
     }
   });
 
-  router.get('/auth/me', requireAuth, (req: Request, res: Response) => {
-    const user = authService.getUserById(req.user!.userId);
+  router.get('/auth/me', requireAuth, async (req: Request, res: Response) => {
+    const user = await authService.getUserById(req.user!.userId);
     res.json({ success: true, user });
   });
 
-  router.post('/auth/logout', requireAuth, (req: Request, res: Response) => {
-    authService.revokeSession(req.user!.userId, req.user!.sessionId);
+  router.post('/auth/logout', requireAuth, async (req: Request, res: Response) => {
+    await authService.revokeSession(req.user!.userId, req.user!.sessionId);
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.clearCookie('token', { httpOnly: true, secure: isHttps, sameSite: isHttps ? 'none' : 'lax' });
     res.json({ success: true, message: 'Logged out successfully' });
   });
 
-  router.get('/auth/sessions', requireAuth, (req: Request, res: Response) => {
-    const sessions = authService.listSessions(req.user!.userId);
+  router.get('/auth/sessions', requireAuth, async (req: Request, res: Response) => {
+    const sessions = await authService.listSessions(req.user!.userId);
     res.json({ success: true, sessions, currentSessionId: req.user!.sessionId });
   });
 
-  router.post('/auth/sessions/revoke', requireAuth, (req: Request, res: Response) => {
+  router.post('/auth/sessions/revoke', requireAuth, async (req: Request, res: Response) => {
     const { sessionId } = req.body;
-    authService.revokeSession(req.user!.userId, sessionId);
+    await authService.revokeSession(req.user!.userId, sessionId);
     res.json({ success: true, message: 'Session revoked' });
   });
 
-  router.post('/auth/2fa/setup', requireAuth, (req: Request, res: Response) => {
-    const result = authService.setup2FA(req.user!.userId);
+  router.post('/auth/2fa/setup', requireAuth, async (req: Request, res: Response) => {
+    const result = await authService.setup2FA(req.user!.userId);
     res.json({ success: true, ...result });
   });
 
-  router.post('/auth/2fa/enable', requireAuth, (req: Request, res: Response) => {
-    const { code } = req.body;
-    authService.enable2FA(req.user!.userId, code);
-    logAudit(req, '2FA_ENABLED', `user:${req.user!.userId}`);
-    res.json({ success: true, message: '2FA enabled successfully' });
+  router.post('/auth/2fa/enable', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const { code } = req.body;
+      await authService.enable2FA(req.user!.userId, code);
+      await logAudit(req, '2FA_ENABLED', `user:${req.user!.userId}`);
+      res.json({ success: true, message: '2FA enabled successfully' });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
 
-  router.post('/auth/2fa/disable', requireAuth, (req: Request, res: Response) => {
-    const { code } = req.body;
-    authService.disable2FA(req.user!.userId, code);
-    logAudit(req, '2FA_DISABLED', `user:${req.user!.userId}`);
-    res.json({ success: true, message: '2FA disabled successfully' });
+  router.post('/auth/2fa/disable', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const { code } = req.body;
+      await authService.disable2FA(req.user!.userId, code);
+      await logAudit(req, '2FA_DISABLED', `user:${req.user!.userId}`);
+      res.json({ success: true, message: '2FA disabled successfully' });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
 
   // ==========================================
   // 3. MARKET DATA (PUBLIC)
   // ==========================================
-  router.get('/market/pairs', (_req: Request, res: Response) => {
-    const pairs = dbMgr.query('SELECT * FROM market_pairs ORDER BY is_active DESC, id ASC');
+  router.get('/market/pairs', async (_req: Request, res: Response) => {
+    const pairs = await dbMgr.query('SELECT * FROM market_pairs ORDER BY is_active DESC, id ASC');
     res.json({
       success: true,
       exchange: 'SILENTSMILE',
@@ -224,7 +240,6 @@ export function createApiRouter(
         isActive: body.isActive,
         tradingStatus: body.tradingStatus,
       });
-      dbMgr.saveToFile();
       res.json({ success: true, pair: cfg });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -259,15 +274,15 @@ export function createApiRouter(
     }
   });
 
-  router.get('/market/tickers', (_req: Request, res: Response) => {
-    const tickers = engineManager.getAllTickers();
+  router.get('/market/tickers', async (_req: Request, res: Response) => {
+    const tickers = await engineManager.getAllTickers();
     res.json({ success: true, tickers });
   });
 
-  router.get('/market/ticker/:pair', (req: Request, res: Response) => {
+  router.get('/market/ticker/:pair', async (req: Request, res: Response) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
-      const ticker = engineManager.getTicker(pairId);
+      const ticker = await engineManager.getTicker(pairId);
       res.json({ success: true, ticker });
     } catch (err: any) {
       res.status(404).json({ success: false, error: err.message });
@@ -285,18 +300,18 @@ export function createApiRouter(
     }
   });
 
-  router.get('/market/trades/:pair', (req: Request, res: Response) => {
+  router.get('/market/trades/:pair', async (req: Request, res: Response) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const limit = parseInt(req.query.limit as string, 10) || 50;
-      const trades = engineManager.getRecentTrades(pairId, limit);
+      const trades = await engineManager.getRecentTrades(pairId, limit);
       res.json({ success: true, trades });
     } catch (err: any) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/market/klines/:pair', (req: Request, res: Response) => {
+  router.get('/market/klines/:pair', async (req: Request, res: Response) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const rawInterval = String(req.query.interval || '1m').trim();
@@ -313,7 +328,7 @@ export function createApiRouter(
       const countBack = req.query.countBack !== undefined ? parseInt(String(req.query.countBack), 10) : undefined;
       const limit = req.query.limit !== undefined ? parseInt(String(req.query.limit), 10) : 300;
 
-      const result = engineManager.getFormattedCandles(pairId, normalizedInterval, {
+      const result = await engineManager.getFormattedCandles(pairId, normalizedInterval, {
         fromSec: fromSec !== undefined && Number.isFinite(fromSec) ? fromSec : undefined,
         toSec: toSec !== undefined && Number.isFinite(toSec) ? toSec : undefined,
         countBack: countBack !== undefined && Number.isFinite(countBack) ? countBack : undefined,
@@ -370,10 +385,6 @@ export function createApiRouter(
         results.push(r);
       }
 
-      if (recordedCount > 0) {
-        dbMgr.saveToFile();
-      }
-
       res.json({
         success: true,
         recordedCount,
@@ -399,7 +410,7 @@ export function createApiRouter(
         clientOrderId,
       });
 
-      logAudit(req, 'PLACE_ORDER', `order:${result.orderId}`, { pairId, side, orderType, price, amount });
+      await logAudit(req, 'PLACE_ORDER', `order:${result.orderId}`, { pairId, side, orderType, price, amount });
       res.json({ success: true, ...result });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -410,14 +421,14 @@ export function createApiRouter(
     try {
       const { pairId, orderId } = req.body;
       await engineManager.cancelOrder(pairId, orderId, req.user!.userId);
-      logAudit(req, 'CANCEL_ORDER', `order:${orderId}`, { pairId });
+      await logAudit(req, 'CANCEL_ORDER', `order:${orderId}`, { pairId });
       res.json({ success: true, message: 'Order successfully cancelled' });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/orders/open', requireAuth, (req: Request, res: Response) => {
+  router.get('/orders/open', requireAuth, async (req: Request, res: Response) => {
     const pairId = req.query.pairId ? decodeURIComponent(req.query.pairId as string) : null;
     let sql = `SELECT * FROM orders WHERE user_id = ? AND status IN ('NEW', 'PARTIALLY_FILLED')`;
     const params: any[] = [req.user!.userId];
@@ -428,12 +439,12 @@ export function createApiRouter(
     }
     sql += ' ORDER BY created_at DESC';
 
-    const orders = dbMgr.query(sql, params);
+    const orders = await dbMgr.query(sql, params);
     res.json({ success: true, orders });
   });
 
-  router.get('/orders/history', requireAuth, (req: Request, res: Response) => {
-    const orders = dbMgr.query(
+  router.get('/orders/history', requireAuth, async (req: Request, res: Response) => {
+    const orders = await dbMgr.query(
       `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`,
       [req.user!.userId]
     );
@@ -443,66 +454,66 @@ export function createApiRouter(
   // ==========================================
   // 5. WALLET & PAYMENTS (AUTHENTICATED)
   // ==========================================
-  router.get('/wallet/balances', requireAuth, (req: Request, res: Response) => {
-    const balances = ledgerService.getAllBalances(req.user!.userId);
+  router.get('/wallet/balances', requireAuth, async (req: Request, res: Response) => {
+    const balances = await ledgerService.getAllBalances(req.user!.userId);
     res.json({ success: true, balances });
   });
 
-  router.get('/wallet/deposit/crypto-address', requireAuth, (req: Request, res: Response) => {
+  router.get('/wallet/deposit/crypto-address', requireAuth, async (req: Request, res: Response) => {
     try {
       const asset = (req.query.asset as string) || 'BTC';
       const chain = (req.query.chain as string) || 'Bitcoin';
-      const address = walletService.getOrCreateDepositAddress(req.user!.userId, asset, chain);
+      const address = await walletService.getOrCreateDepositAddress(req.user!.userId, asset, chain);
       res.json({ success: true, address });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/wallet/deposit/simulate-chain', requireAuth, (req: Request, res: Response) => {
+  router.post('/wallet/deposit/simulate-chain', requireAuth, async (req: Request, res: Response) => {
     try {
       const { address, amount, confirmations } = req.body;
-      const result = walletService.simulateChainDeposit({
+      const result = await walletService.simulateChainDeposit({
         address,
         amount: parseInt(amount, 10),
         confirmations: confirmations || 6,
       });
-      logAudit(req, 'SIMULATE_CHAIN_DEPOSIT', `address:${address}`, { amount });
+      await logAudit(req, 'SIMULATE_CHAIN_DEPOSIT', `address:${address}`, { amount });
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/wallet/deposit/va-create', requireAuth, (req: Request, res: Response) => {
+  router.post('/wallet/deposit/va-create', requireAuth, async (req: Request, res: Response) => {
     try {
       const { bankCode } = req.body;
-      const va = walletService.createVirtualAccount(req.user!.userId, bankCode || 'BCA');
+      const va = await walletService.createVirtualAccount(req.user!.userId, bankCode || 'BCA');
       res.json({ success: true, virtualAccount: va });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/wallet/deposit/va-simulate-webhook', requireAuth, (req: Request, res: Response) => {
+  router.post('/wallet/deposit/va-simulate-webhook', requireAuth, async (req: Request, res: Response) => {
     try {
       const { virtualAccountNumber, amount } = req.body;
-      const result = walletService.simulateVaPaymentWebhook({
+      const result = await walletService.simulateVaPaymentWebhook({
         virtualAccountNumber,
         paidAmount: parseInt(amount, 10),
         userId: req.user!.userId,
       });
-      logAudit(req, 'SIMULATE_VA_PAYMENT', `va:${virtualAccountNumber}`, { amount });
+      await logAudit(req, 'SIMULATE_VA_PAYMENT', `va:${virtualAccountNumber}`, { amount });
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/wallet/withdraw', requireAuth, (req: Request, res: Response) => {
+  router.post('/wallet/withdraw', requireAuth, async (req: Request, res: Response) => {
     try {
       const { asset, amount, fee, destinationAddress, destinationBankName, destinationAccountName } = req.body;
-      const result = walletService.requestWithdrawal({
+      const result = await walletService.requestWithdrawal({
         userId: req.user!.userId,
         asset,
         amount: parseInt(amount, 10),
@@ -512,23 +523,23 @@ export function createApiRouter(
         destinationAccountName,
       });
 
-      logAudit(req, 'REQUEST_WITHDRAWAL', `withdrawal:${result.id}`, { asset, amount, destinationAddress });
+      await logAudit(req, 'REQUEST_WITHDRAWAL', `withdrawal:${result.id}`, { asset, amount, destinationAddress });
       res.json({ success: true, withdrawal: result });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/wallet/withdrawals', requireAuth, (req: Request, res: Response) => {
-    const list = dbMgr.query(
+  router.get('/wallet/withdrawals', requireAuth, async (req: Request, res: Response) => {
+    const list = await dbMgr.query(
       'SELECT * FROM withdrawals WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
       [req.user!.userId]
     );
     res.json({ success: true, withdrawals: list });
   });
 
-  router.get('/wallet/admin/withdrawals', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const list = dbMgr.query(
+  router.get('/wallet/admin/withdrawals', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const list = await dbMgr.query(
       `SELECT w.*, u.email as user_email, u.name as user_name
        FROM withdrawals w
        JOIN users u ON w.user_id = u.id
@@ -537,22 +548,22 @@ export function createApiRouter(
     res.json({ success: true, withdrawals: list });
   });
 
-  router.post('/wallet/withdrawals/:id/approve', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/wallet/withdrawals/:id/approve', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { txHash } = req.body;
-      const result = walletService.approveWithdrawal(req.params.id, req.user!.userId, txHash);
-      logAudit(req, 'APPROVE_WITHDRAWAL', `withdrawal:${req.params.id}`, { txHash });
+      const result = await walletService.approveWithdrawal(req.params.id, req.user!.userId, txHash);
+      await logAudit(req, 'APPROVE_WITHDRAWAL', `withdrawal:${req.params.id}`, { txHash });
       res.json({ success: true, withdrawal: result });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/wallet/withdrawals/:id/reject', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/wallet/withdrawals/:id/reject', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { reason } = req.body;
-      const result = walletService.rejectWithdrawal(req.params.id, req.user!.userId, reason || 'Rejected by administrator');
-      logAudit(req, 'REJECT_WITHDRAWAL', `withdrawal:${req.params.id}`, { reason });
+      const result = await walletService.rejectWithdrawal(req.params.id, req.user!.userId, reason || 'Rejected by administrator');
+      await logAudit(req, 'REJECT_WITHDRAWAL', `withdrawal:${req.params.id}`, { reason });
       res.json({ success: true, withdrawal: result });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -562,16 +573,16 @@ export function createApiRouter(
   // ==========================================
   // 5b. ASSET & NETWORK MANAGEMENT
   // ==========================================
-  router.get('/assets', (_req: Request, res: Response) => {
+  router.get('/assets', async (_req: Request, res: Response) => {
     try {
-      const assets = dbMgr.query<any>(
+      const assets = await dbMgr.query<any>(
         `SELECT a.*, l.status as listing_status, l.deposit_status as listing_deposit_status, l.withdrawal_status as listing_withdrawal_status
          FROM assets a
          LEFT JOIN listings l ON a.listing_id = l.id
          ORDER BY a.category ASC, a.symbol ASC`
       );
 
-      const networks = dbMgr.query<any>(
+      const networks = await dbMgr.query<any>(
         `SELECT * FROM asset_networks ORDER BY asset_id ASC, network_name ASC`
       );
 
@@ -589,15 +600,15 @@ export function createApiRouter(
     }
   });
 
-  router.get('/assets/:symbol/networks', (req: Request, res: Response) => {
+  router.get('/assets/:symbol/networks', async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
+      const asset = await dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
       if (!asset) {
         return res.status(404).json({ success: false, error: 'Asset not found' });
       }
 
-      const networks = dbMgr.query<any>(
+      const networks = await dbMgr.query<any>(
         'SELECT * FROM asset_networks WHERE asset_id = ? ORDER BY network_name ASC',
         [asset.id]
       );
@@ -607,10 +618,10 @@ export function createApiRouter(
     }
   });
 
-  router.post('/assets/:symbol/networks', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/assets/:symbol/networks', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
+      const asset = await dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
       if (!asset) {
         return res.status(404).json({ success: false, error: 'Asset not found' });
       }
@@ -638,7 +649,7 @@ export function createApiRouter(
       const now = Date.now();
       const id = `net_${asset.id}_${networkId}`;
 
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO asset_networks (
           id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
           decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
@@ -671,43 +682,43 @@ export function createApiRouter(
         ]
       );
 
-      logAudit(req, 'CONFIG_ASSET_NETWORK', `asset:${symbol}:${networkId}`, { networkName, chainType, withdrawalFee });
-      const updated = dbMgr.queryOne('SELECT * FROM asset_networks WHERE id = ?', [id]);
+      await logAudit(req, 'CONFIG_ASSET_NETWORK', `asset:${symbol}:${networkId}`, { networkName, chainType, withdrawalFee });
+      const updated = await dbMgr.queryOne('SELECT * FROM asset_networks WHERE id = ?', [id]);
       res.json({ success: true, network: updated });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/assets/:symbol/toggle-status', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/assets/:symbol/toggle-status', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
       const { feature, status, networkId } = req.body;
-      const asset = dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
+      const asset = await dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
       if (!asset) return res.status(404).json({ success: false, error: 'Asset not found' });
 
       const now = Date.now();
       if (networkId) {
         const field = feature === 'deposit' ? 'deposit_status' : 'withdrawal_status';
-        dbMgr.execute(
+        await dbMgr.execute(
           `UPDATE asset_networks SET ${field} = ?, updated_at = ? WHERE asset_id = ? AND network_id = ?`,
           [status, now, asset.id, networkId]
         );
       } else {
         const field = feature === 'deposit' ? 'deposit_enabled' : 'withdrawal_enabled';
         const val = status === 'OPEN' || status === 1 ? 1 : 0;
-        dbMgr.execute(`UPDATE assets SET ${field} = ?, updated_at = ? WHERE id = ?`, [val, now, asset.id]);
+        await dbMgr.execute(`UPDATE assets SET ${field} = ?, updated_at = ? WHERE id = ?`, [val, now, asset.id]);
       }
 
-      logAudit(req, 'TOGGLE_ASSET_STATUS', `asset:${symbol}`, { feature, status, networkId });
+      await logAudit(req, 'TOGGLE_ASSET_STATUS', `asset:${symbol}`, { feature, status, networkId });
       res.json({ success: true, message: `Status updated successfully for ${symbol}` });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/wallet/ledger-entries', requireAuth, (req: Request, res: Response) => {
-    const entries = dbMgr.query(
+  router.get('/wallet/ledger-entries', requireAuth, async (req: Request, res: Response) => {
+    const entries = await dbMgr.query(
       `SELECT e.*, t.category, t.description
        FROM ledger_entries e
        JOIN ledger_accounts a ON e.account_id = a.id
@@ -722,33 +733,33 @@ export function createApiRouter(
   // ==========================================
   // 6. KYC VERIFICATION (AUTHENTICATED)
   // ==========================================
-  router.get('/kyc/me', requireAuth, (req: Request, res: Response) => {
-    const app = kycService.getApplicationByUserId(req.user!.userId);
-    const user = authService.getUserById(req.user!.userId);
+  router.get('/kyc/me', requireAuth, async (req: Request, res: Response) => {
+    const app = await kycService.getApplicationByUserId(req.user!.userId);
+    const user = await authService.getUserById(req.user!.userId);
     res.json({ success: true, application: app, kycLevel: user?.kyc_level || 0 });
   });
 
-  router.post('/kyc/submit', requireAuth, (req: Request, res: Response) => {
+  router.post('/kyc/submit', requireAuth, async (req: Request, res: Response) => {
     try {
       const { fullName, idNumber, idCardUrl, selfieUrl } = req.body;
-      const app = kycService.submitApplication({
+      const app = await kycService.submitApplication({
         userId: req.user!.userId,
         fullName,
         idNumber,
         idCardUrl,
         selfieUrl,
       });
-      logAudit(req, 'SUBMIT_KYC', `kyc:${app.id}`, { fullName, idNumber });
+      await logAudit(req, 'SUBMIT_KYC', `kyc:${app.id}`, { fullName, idNumber });
       res.json({ success: true, application: app });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/kyc/sumsub-webhook', (req: Request, res: Response) => {
+  router.post('/kyc/sumsub-webhook', async (req: Request, res: Response) => {
     try {
       const { vendorReference, reviewResult, moderationComment } = req.body;
-      const result = kycService.simulateSumsubWebhook({
+      const result = await kycService.simulateSumsubWebhook({
         vendorReference,
         reviewResult,
         moderationComment,
@@ -762,79 +773,79 @@ export function createApiRouter(
   // ==========================================
   // 7. PUBLIC API KEYS (AUTHENTICATED)
   // ==========================================
-  router.post('/keys/create', requireAuth, (req: Request, res: Response) => {
+  router.post('/keys/create', requireAuth, async (req: Request, res: Response) => {
     try {
       const { permissions, ipWhitelist, rateLimitRpm } = req.body;
-      const key = apiKeyService.createApiKey(
+      const key = await apiKeyService.createApiKey(
         req.user!.userId,
         permissions,
         ipWhitelist,
         parseInt(rateLimitRpm || '120', 10)
       );
-      logAudit(req, 'CREATE_API_KEY', `key:${key.keyId}`);
+      await logAudit(req, 'CREATE_API_KEY', `key:${key.keyId}`);
       res.json({ success: true, apiKey: key });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/keys', requireAuth, (req: Request, res: Response) => {
-    const keys = apiKeyService.listApiKeys(req.user!.userId);
+  router.get('/keys', requireAuth, async (req: Request, res: Response) => {
+    const keys = await apiKeyService.listApiKeys(req.user!.userId);
     res.json({ success: true, keys });
   });
 
-  router.post('/keys/revoke', requireAuth, (req: Request, res: Response) => {
+  router.post('/keys/revoke', requireAuth, async (req: Request, res: Response) => {
     const { keyId } = req.body;
-    apiKeyService.revokeApiKey(req.user!.userId, keyId);
-    logAudit(req, 'REVOKE_API_KEY', `key:${keyId}`);
+    await apiKeyService.revokeApiKey(req.user!.userId, keyId);
+    await logAudit(req, 'REVOKE_API_KEY', `key:${keyId}`);
     res.json({ success: true, message: 'API key revoked' });
   });
 
   // ==========================================
   // 8. ADMIN PANEL & COMPLIANCE (ROLE: ADMIN)
   // ==========================================
-  router.get('/admin/users', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const users = dbMgr.query(
+  router.get('/admin/users', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const users = await dbMgr.query(
       'SELECT id, email, role, status, kyc_level, totp_enabled, daily_withdraw_limit_idr, created_at FROM users ORDER BY created_at DESC LIMIT 200'
     );
     res.json({ success: true, users });
   });
 
-  router.post('/admin/users/freeze', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/users/freeze', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     const { targetUserId, reason } = req.body;
-    complianceService.freezeAccount(targetUserId, reason || 'Compliance Hold', req.user!.userId, req.ip);
+    await complianceService.freezeAccount(targetUserId, reason || 'Compliance Hold', req.user!.userId, req.ip);
     res.json({ success: true, message: `Account ${targetUserId} has been frozen` });
   });
 
-  router.post('/admin/users/unfreeze', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/users/unfreeze', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     const { targetUserId, reason } = req.body;
-    complianceService.unfreezeAccount(targetUserId, reason || 'Hold Released', req.user!.userId, req.ip);
+    await complianceService.unfreezeAccount(targetUserId, reason || 'Hold Released', req.user!.userId, req.ip);
     res.json({ success: true, message: `Account ${targetUserId} has been un-frozen` });
   });
 
-  router.get('/admin/kyc/pending', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const pending = kycService.getPendingApplications();
+  router.get('/admin/kyc/pending', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const pending = await kycService.getPendingApplications();
     res.json({ success: true, applications: pending });
   });
 
-  router.post('/admin/kyc/review', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/kyc/review', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { applicationId, decision, rejectReason } = req.body;
-      const updated = kycService.reviewApplication({
+      const updated = await kycService.reviewApplication({
         applicationId,
         reviewerId: req.user!.userId,
         decision,
         rejectReason,
       });
-      logAudit(req, 'REVIEW_KYC', `kyc:${applicationId}`, { decision, rejectReason });
+      await logAudit(req, 'REVIEW_KYC', `kyc:${applicationId}`, { decision, rejectReason });
       res.json({ success: true, application: updated });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/admin/withdrawals/pending', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const pending = dbMgr.query(
+  router.get('/admin/withdrawals/pending', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const pending = await dbMgr.query(
       `SELECT w.*, u.email, u.kyc_level
        FROM withdrawals w
        JOIN users u ON w.user_id = u.id
@@ -843,80 +854,80 @@ export function createApiRouter(
     res.json({ success: true, withdrawals: pending });
   });
 
-  router.post('/admin/withdrawals/approve', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/withdrawals/approve', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { withdrawalId, txHash } = req.body;
-      const updated = walletService.approveWithdrawal(withdrawalId, req.user!.userId, txHash);
-      logAudit(req, 'APPROVE_WITHDRAWAL', `withdrawal:${withdrawalId}`, { txHash });
+      const updated = await walletService.approveWithdrawal(withdrawalId, req.user!.userId, txHash);
+      await logAudit(req, 'APPROVE_WITHDRAWAL', `withdrawal:${withdrawalId}`, { txHash });
       res.json({ success: true, withdrawal: updated });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/admin/withdrawals/reject', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/withdrawals/reject', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { withdrawalId, reason } = req.body;
-      const updated = walletService.rejectWithdrawal(withdrawalId, req.user!.userId, reason || 'Rejected by admin');
-      logAudit(req, 'REJECT_WITHDRAWAL', `withdrawal:${withdrawalId}`, { reason });
+      const updated = await walletService.rejectWithdrawal(withdrawalId, req.user!.userId, reason || 'Rejected by admin');
+      await logAudit(req, 'REJECT_WITHDRAWAL', `withdrawal:${withdrawalId}`, { reason });
       res.json({ success: true, withdrawal: updated });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/admin/pairs/halt', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/pairs/halt', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     const { pairId, status } = req.body;
-    engineManager.setTradingStatus(pairId, status);
-    logAudit(req, 'HALT_PAIR', `pair:${pairId}`, { status });
+    await engineManager.setTradingStatus(pairId, status);
+    await logAudit(req, 'HALT_PAIR', `pair:${pairId}`, { status });
     res.json({ success: true, message: `Pair ${pairId} status updated to ${status}` });
   });
 
-  router.post('/admin/pairs/fees', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/pairs/fees', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     const { pairId, makerBps, takerBps } = req.body;
-    engineManager.updateFees(pairId, parseInt(makerBps, 10), parseInt(takerBps, 10));
-    logAudit(req, 'UPDATE_FEES', `pair:${pairId}`, { makerBps, takerBps });
+    await engineManager.updateFees(pairId, parseInt(makerBps, 10), parseInt(takerBps, 10));
+    await logAudit(req, 'UPDATE_FEES', `pair:${pairId}`, { makerBps, takerBps });
     res.json({ success: true, message: `Pair ${pairId} fees updated to ${makerBps}/${takerBps} bps` });
   });
 
-  router.get('/admin/audit-logs', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const logs = complianceService.getAuditLogs(100);
+  router.get('/admin/audit-logs', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const logs = await complianceService.getAuditLogs(100);
     res.json({ success: true, logs });
   });
 
-  router.get('/admin/compliance-alerts', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const alerts = complianceService.scanSuspiciousActivities();
+  router.get('/admin/compliance-alerts', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const alerts = await complianceService.scanSuspiciousActivities();
     res.json({ success: true, alerts });
   });
 
-  router.get('/admin/compliance-report', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.get('/admin/compliance-report', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     const type = ((req.query.type as string) || 'TRADES').toUpperCase() as 'TRADES' | 'LEDGER' | 'AUDIT';
-    const csvData = complianceService.generateComplianceReport(type);
+    const csvData = await complianceService.generateComplianceReport(type);
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', `attachment; filename=compliance_${type.toLowerCase()}_${Date.now()}.csv`);
     res.send(csvData);
   });
 
-  router.get('/admin/ledger-audit', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    const audit = ledgerService.verifyLedgerIntegrity();
+  router.get('/admin/ledger-audit', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
+    const audit = await ledgerService.verifyLedgerIntegrity();
     res.json({ success: true, audit });
   });
 
   // ==========================================
   // 9. INITIAL LISTING & SCHEDULER SYSTEM
   // ==========================================
-  router.get('/listings', (_req: Request, res: Response) => {
+  router.get('/listings', async (_req: Request, res: Response) => {
     try {
-      const listings = listingService.getAllListings();
+      const listings = await listingService.getAllListings();
       res.json({ success: true, listings });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/listings/:id', (req: Request, res: Response) => {
+  router.get('/listings/:id', async (req: Request, res: Response) => {
     try {
-      const listing = listingService.getListingById(req.params.id);
+      const listing = await listingService.getListingById(req.params.id);
       if (!listing) return res.status(404).json({ success: false, error: 'Listing not found' });
       res.json({ success: true, listing });
     } catch (err: any) {
@@ -924,77 +935,77 @@ export function createApiRouter(
     }
   });
 
-  router.post('/listings/pair', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/listings/pair', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
-      const listing = listingService.createMarketPairDraft({
+      const listing = await listingService.createMarketPairDraft({
         ...req.body,
         actorId: req.user!.userId,
       });
-      logAudit(req, 'CREATE_MARKET_PAIR', `pair:${listing.market_id}`, req.body);
+      await logAudit(req, 'CREATE_MARKET_PAIR', `pair:${listing.market_id}`, req.body);
       res.json({ success: true, listing });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/listings/:id/review', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/listings/:id/review', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { action, reason } = req.body;
-      const listing = listingService.reviewListing(req.params.id, action, req.user!.userId, reason);
-      logAudit(req, `LISTING_REVIEW_${action.toUpperCase()}`, `listing:${req.params.id}`, { reason });
+      const listing = await listingService.reviewListing(req.params.id, action, req.user!.userId, reason);
+      await logAudit(req, `LISTING_REVIEW_${action.toUpperCase()}`, `listing:${req.params.id}`, { reason });
       res.json({ success: true, listing });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/listings/:id/schedule', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/listings/:id/schedule', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
-      const listing = listingService.scheduleListing(req.params.id, {
+      const listing = await listingService.scheduleListing(req.params.id, {
         ...req.body,
         actorId: req.user!.userId,
       });
-      logAudit(req, 'SCHEDULE_LISTING', `listing:${req.params.id}`, req.body);
+      await logAudit(req, 'SCHEDULE_LISTING', `listing:${req.params.id}`, req.body);
       res.json({ success: true, listing });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/listings/:id/allocate-funding', requireAuth, (req: Request, res: Response) => {
+  router.post('/listings/:id/allocate-funding', requireAuth, async (req: Request, res: Response) => {
     try {
       if (req.user?.role !== 'admin' && req.user?.role !== 'market_maker') {
         return res.status(403).json({ success: false, error: 'Unauthorized' });
       }
       const { asset, amount, idempotencyKey } = req.body;
-      const result = listingService.allocateTreasuryFunding(
+      const result = await listingService.allocateTreasuryFunding(
         req.params.id,
         asset,
         parseInt(amount, 10),
         req.user!.userId,
         idempotencyKey || `alloc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       );
-      logAudit(req, 'ALLOCATE_MM_FUNDING', `listing:${req.params.id}`, { asset, amount });
+      await logAudit(req, 'ALLOCATE_MM_FUNDING', `listing:${req.params.id}`, { asset, amount });
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/listings/:id/toggle-access', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/listings/:id/toggle-access', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { feature, status } = req.body;
-      const listing = listingService.toggleFeatureAccess(req.params.id, feature, status, req.user!.userId);
-      logAudit(req, 'TOGGLE_FEATURE_ACCESS', `listing:${req.params.id}`, { feature, status });
+      const listing = await listingService.toggleFeatureAccess(req.params.id, feature, status, req.user!.userId);
+      await logAudit(req, 'TOGGLE_FEATURE_ACCESS', `listing:${req.params.id}`, { feature, status });
       res.json({ success: true, listing });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/listings/reconcile', (_req: Request, res: Response) => {
+  router.post('/listings/reconcile', async (_req: Request, res: Response) => {
     try {
-      const transitions = listingService.reconcileSchedules();
+      const transitions = await listingService.reconcileSchedules();
       res.json({ success: true, transitions });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -1004,10 +1015,10 @@ export function createApiRouter(
   // ==========================================
   // 10. ASSET & NETWORK MANAGEMENT (BASE ASSET & CREATION)
   // ==========================================
-  router.get('/assets', (_req: Request, res: Response) => {
+  router.get('/assets', async (_req: Request, res: Response) => {
     try {
-      const assets = dbMgr.query<any>('SELECT * FROM assets ORDER BY created_at ASC');
-      const networks = dbMgr.query<any>('SELECT * FROM asset_networks ORDER BY created_at ASC');
+      const assets = await dbMgr.query<any>('SELECT * FROM assets ORDER BY created_at ASC');
+      const networks = await dbMgr.query<any>('SELECT * FROM asset_networks ORDER BY created_at ASC');
 
       const fullAssets = assets.map((a: any) => ({
         ...a,
@@ -1020,7 +1031,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/assets', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/assets', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const {
         symbol,
@@ -1048,7 +1059,7 @@ export function createApiRouter(
       }
 
       const cleanSymbol = symbol.trim().toUpperCase();
-      const existing = dbMgr.queryOne('SELECT id FROM assets WHERE symbol = ?', [cleanSymbol]);
+      const existing = await dbMgr.queryOne('SELECT id FROM assets WHERE symbol = ?', [cleanSymbol]);
       if (existing) {
         return res.status(400).json({ success: false, error: `Aset dengan simbol ${cleanSymbol} sudah terdaftar.` });
       }
@@ -1056,7 +1067,7 @@ export function createApiRouter(
       const assetId = `ast_${cleanSymbol.toLowerCase()}`;
       const now = Date.now();
 
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO assets (
           id, symbol, name, decimals, category, color, deposit_enabled, withdrawal_enabled,
           primary_chain, token_standard, contract_address, total_supply, max_supply, circulating_supply,
@@ -1090,7 +1101,7 @@ export function createApiRouter(
       // If initial network is provided, create it
       if (initialNetwork) {
         const netId = initialNetwork.networkId || `${cleanSymbol.toLowerCase()}-default`;
-        dbMgr.execute(
+        await dbMgr.execute(
           `INSERT INTO asset_networks (
             id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
             decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
@@ -1120,8 +1131,7 @@ export function createApiRouter(
         );
       }
 
-      logAudit(req, 'CREATE_BASE_ASSET', `asset:${cleanSymbol}`, { symbol: cleanSymbol, name });
-      dbMgr.saveToFile();
+      await logAudit(req, 'CREATE_BASE_ASSET', `asset:${cleanSymbol}`, { symbol: cleanSymbol, name });
 
       res.json({
         success: true,
@@ -1141,10 +1151,10 @@ export function createApiRouter(
     }
   });
 
-  router.put('/assets/:symbol', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.put('/assets/:symbol', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const existing = dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
+      const existing = await dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', [symbol]);
       if (!existing) {
         return res.status(404).json({ success: false, error: `Aset ${symbol} tidak ditemukan.` });
       }
@@ -1169,7 +1179,7 @@ export function createApiRouter(
       } = req.body;
 
       const now = Date.now();
-      dbMgr.execute(
+      await dbMgr.execute(
         `UPDATE assets SET
           name = COALESCE(?, name),
           category = COALESCE(?, category),
@@ -1211,8 +1221,7 @@ export function createApiRouter(
         ]
       );
 
-      logAudit(req, 'UPDATE_BASE_ASSET', `asset:${symbol}`, req.body);
-      dbMgr.saveToFile();
+      await logAudit(req, 'UPDATE_BASE_ASSET', `asset:${symbol}`, req.body);
 
       res.json({ success: true, message: `Aset ${symbol} berhasil diperbarui.` });
     } catch (err: any) {
@@ -1220,10 +1229,10 @@ export function createApiRouter(
     }
   });
 
-  router.get('/assets/:symbol/networks', (req: Request, res: Response) => {
+  router.get('/assets/:symbol/networks', async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const networks = dbMgr.query(
+      const networks = await dbMgr.query(
         'SELECT an.* FROM asset_networks an JOIN assets a ON an.asset_id = a.id WHERE a.symbol = ?',
         [symbol]
       );
@@ -1233,21 +1242,38 @@ export function createApiRouter(
     }
   });
 
-  router.post('/assets/:symbol/networks', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/assets/:symbol/networks', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne<any>('SELECT id FROM assets WHERE symbol = ?', [symbol]);
+      const asset = await dbMgr.queryOne<any>('SELECT id FROM assets WHERE symbol = ?', [symbol]);
       if (!asset) return res.status(404).json({ success: false, error: 'Aset tidak ditemukan' });
 
       const n = req.body;
       const now = Date.now();
-      dbMgr.execute(
-        `INSERT OR REPLACE INTO asset_networks (
+      await dbMgr.execute(
+        `INSERT INTO asset_networks (
           id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
           decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
           withdrawal_fee, min_withdrawal, is_memo_required, explorer_tx_url, explorer_address_url,
           rpc_endpoint, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(asset_id, network_id) DO UPDATE SET
+          network_name = excluded.network_name,
+          chain_type = excluded.chain_type,
+          native_currency = excluded.native_currency,
+          contract_address = excluded.contract_address,
+          decimals = excluded.decimals,
+          min_deposit = excluded.min_deposit,
+          deposit_confirmations = excluded.deposit_confirmations,
+          deposit_status = excluded.deposit_status,
+          withdrawal_status = excluded.withdrawal_status,
+          withdrawal_fee = excluded.withdrawal_fee,
+          min_withdrawal = excluded.min_withdrawal,
+          is_memo_required = excluded.is_memo_required,
+          explorer_tx_url = excluded.explorer_tx_url,
+          explorer_address_url = excluded.explorer_address_url,
+          rpc_endpoint = excluded.rpc_endpoint,
+          updated_at = excluded.updated_at`,
         [
           `net_${asset.id}_${n.networkId}`,
           asset.id,
@@ -1271,50 +1297,39 @@ export function createApiRouter(
           now,
         ]
       );
-      dbMgr.saveToFile();
       res.json({ success: true });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/assets/:symbol/toggle-status', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/assets/:symbol/toggle-status', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
       const { feature, enabled } = req.body;
       const col = feature === 'deposit' ? 'deposit_enabled' : 'withdrawal_enabled';
-      dbMgr.execute(`UPDATE assets SET ${col} = ?, updated_at = ? WHERE symbol = ?`, [
+      await dbMgr.execute(`UPDATE assets SET ${col} = ?, updated_at = ? WHERE symbol = ?`, [
         enabled ? 1 : 0,
         Date.now(),
         symbol,
       ]);
-      dbMgr.saveToFile();
       res.json({ success: true });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
-    }
-  });
-
-  router.get('/wallet/admin/withdrawals', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
-    try {
-      const withdrawals = dbMgr.query('SELECT * FROM ledger_transactions WHERE transaction_type = ? ORDER BY timestamp DESC LIMIT 100', ['WITHDRAWAL']);
-      res.json({ success: true, withdrawals });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
     }
   });
 
   // ==========================================
   // 11. MARKET MAKER CONSOLE & RISK ENGINE
   // ==========================================
-  router.get('/mm/bots', requireAuth, (req: Request, res: Response) => {
+  router.get('/mm/bots', requireAuth, async (req: Request, res: Response) => {
     try {
       const user = req.user!;
       let bots: any[];
       if (user.role === 'admin') {
-        bots = dbMgr.query('SELECT * FROM mm_bots ORDER BY updated_at DESC');
+        bots = await dbMgr.query('SELECT * FROM mm_bots ORDER BY updated_at DESC');
       } else {
-        bots = dbMgr.query('SELECT * FROM mm_bots WHERE account_id = ? ORDER BY updated_at DESC', [user.userId]);
+        bots = await dbMgr.query('SELECT * FROM mm_bots WHERE account_id = ? ORDER BY updated_at DESC', [user.userId]);
       }
 
       const parsed = bots.map((b) => ({
@@ -1329,7 +1344,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/mm/bots', requireAuth, (req: Request, res: Response) => {
+  router.post('/mm/bots', requireAuth, async (req: Request, res: Response) => {
     try {
       const user = req.user!;
       if (user.role !== 'admin' && user.role !== 'market_maker') {
@@ -1362,13 +1377,28 @@ export function createApiRouter(
       const targetAccountId = accountId || (user.role === 'admin' ? 'usr_mm_01' : user.userId);
       const botStatus = initialStatus === 'RUNNING' ? 'RUNNING' : 'STOPPED';
 
-      dbMgr.execute(
-        `INSERT OR REPLACE INTO mm_bots (
+      await dbMgr.execute(
+        `INSERT INTO mm_bots (
           id, name, strategy, account_id, api_key_id, target_market_symbol,
           mapping_config_json, depth_config_json, risk_profile_json, status,
           dry_run, min_reprice_interval_ms, min_price_change_bps, target_spread_bps,
           version, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET
+          name = excluded.name,
+          strategy = excluded.strategy,
+          account_id = excluded.account_id,
+          api_key_id = excluded.api_key_id,
+          target_market_symbol = excluded.target_market_symbol,
+          mapping_config_json = excluded.mapping_config_json,
+          depth_config_json = excluded.depth_config_json,
+          risk_profile_json = excluded.risk_profile_json,
+          status = excluded.status,
+          dry_run = excluded.dry_run,
+          min_reprice_interval_ms = excluded.min_reprice_interval_ms,
+          min_price_change_bps = excluded.min_price_change_bps,
+          target_spread_bps = excluded.target_spread_bps,
+          updated_at = excluded.updated_at`,
         [
           botId,
           name.trim(),
@@ -1390,8 +1420,7 @@ export function createApiRouter(
         ]
       );
 
-      logAudit(req, 'CREATE_MM_BOT', `bot:${botId}`, { name, targetMarketSymbol });
-      dbMgr.saveToFile();
+      await logAudit(req, 'CREATE_MM_BOT', `bot:${botId}`, { name, targetMarketSymbol });
 
       res.json({ success: true, botId, message: 'Bot successfully created and configured' });
     } catch (err: any) {
@@ -1399,9 +1428,9 @@ export function createApiRouter(
     }
   });
 
-  router.put('/mm/bots/:id', requireAuth, (req: Request, res: Response) => {
+  router.put('/mm/bots/:id', requireAuth, async (req: Request, res: Response) => {
     try {
-      const bot = dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
+      const bot = await dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: 'Bot not found' });
 
       const {
@@ -1417,7 +1446,7 @@ export function createApiRouter(
         dryRun,
       } = req.body;
 
-      dbMgr.execute(
+      await dbMgr.execute(
         `UPDATE mm_bots
          SET name = COALESCE(?, name),
              strategy = COALESCE(?, strategy),
@@ -1448,8 +1477,7 @@ export function createApiRouter(
         ]
       );
 
-      logAudit(req, 'UPDATE_MM_BOT', `bot:${req.params.id}`, { name, targetMarketSymbol });
-      dbMgr.saveToFile();
+      await logAudit(req, 'UPDATE_MM_BOT', `bot:${req.params.id}`, { name, targetMarketSymbol });
       res.json({ success: true, message: 'Bot configuration updated' });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -1458,7 +1486,7 @@ export function createApiRouter(
 
   router.delete('/mm/bots/:id', requireAuth, async (req: Request, res: Response) => {
     try {
-      const bot = dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
+      const bot = await dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: 'Bot not found' });
 
       try {
@@ -1466,7 +1494,7 @@ export function createApiRouter(
         await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
       } catch {
         // Cancel open orders belonging to bot account directly via EngineManager when isolated
-        const openOrds = dbMgr.query<any>(
+        const openOrds = await dbMgr.query<any>(
           "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
           [bot.account_id, bot.target_market_symbol]
         );
@@ -1477,9 +1505,8 @@ export function createApiRouter(
         }
       }
 
-      dbMgr.execute('DELETE FROM mm_bots WHERE id = ?', [req.params.id]);
-      logAudit(req, 'DELETE_MM_BOT', `bot:${req.params.id}`, { name: bot.name });
-      dbMgr.saveToFile();
+      await dbMgr.execute('DELETE FROM mm_bots WHERE id = ?', [req.params.id]);
+      await logAudit(req, 'DELETE_MM_BOT', `bot:${req.params.id}`, { name: bot.name });
       res.json({ success: true, message: 'Bot deleted' });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });
@@ -1489,7 +1516,7 @@ export function createApiRouter(
   router.post('/mm/bots/:id/lifecycle', requireAuth, async (req: Request, res: Response) => {
     try {
       const { action } = req.body; // 'START' | 'PAUSE' | 'RESUME' | 'STOP' | 'EMERGENCY_STOP'
-      const bot = dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
+      const bot = await dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: 'Bot not found' });
 
       let nextStatus = bot.status;
@@ -1502,7 +1529,7 @@ export function createApiRouter(
           const supervisor = WorkerSupervisor.getInstance();
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
         } catch {
-          const openOrds = dbMgr.query<any>(
+          const openOrds = await dbMgr.query<any>(
             "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
             [bot.account_id, bot.target_market_symbol]
           );
@@ -1514,8 +1541,8 @@ export function createApiRouter(
         }
       }
 
-      dbMgr.execute(
-        'UPDATE mm_bots SET status = ?, active_open_orders_count = CASE WHEN ? != \'RUNNING\' THEN 0 ELSE active_open_orders_count END, error_message = NULL, updated_at = ? WHERE id = ?',
+      await dbMgr.execute(
+        `UPDATE mm_bots SET status = ?, active_open_orders_count = CASE WHEN CAST(? AS TEXT) != 'RUNNING' THEN 0 ELSE active_open_orders_count END, error_message = NULL, updated_at = ? WHERE id = ?`,
         [nextStatus, nextStatus, Date.now(), req.params.id]
       );
 
@@ -1526,7 +1553,7 @@ export function createApiRouter(
         } catch {
           // When isolated, enqueue durable bot job for the dedicated bot-worker process
           try {
-            jobQueue.enqueueJob({
+            await jobQueue.enqueueJob({
               botId: bot.id,
               botType: 'MM_BOT_TICK',
               userId: bot.account_id,
@@ -1537,8 +1564,7 @@ export function createApiRouter(
         }
       }
 
-      logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
-      dbMgr.saveToFile();
+      await logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
 
       res.json({ success: true, status: nextStatus, message: `Bot status updated to ${nextStatus}` });
     } catch (err: any) {
@@ -1548,7 +1574,7 @@ export function createApiRouter(
 
   router.post('/mm/bots/emergency-stop', requireAuth, async (req: Request, res: Response) => {
     try {
-      const runningBots = dbMgr.query<any>("SELECT * FROM mm_bots WHERE status = 'RUNNING'");
+      const runningBots = await dbMgr.query<any>("SELECT * FROM mm_bots WHERE status = 'RUNNING'");
       try {
         const supervisor = WorkerSupervisor.getInstance();
         for (const bot of runningBots) {
@@ -1556,7 +1582,7 @@ export function createApiRouter(
         }
       } catch {
         for (const bot of runningBots) {
-          const openOrds = dbMgr.query<any>(
+          const openOrds = await dbMgr.query<any>(
             "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
             [bot.account_id, bot.target_market_symbol]
           );
@@ -1568,28 +1594,27 @@ export function createApiRouter(
         }
       }
 
-      dbMgr.execute(
+      await dbMgr.execute(
         "UPDATE mm_bots SET status = 'STOPPED', active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ?",
         [Date.now()]
       );
-      logAudit(req, 'GLOBAL_EMERGENCY_STOP', 'mm_bots:all', { stoppedCount: runningBots.length });
-      dbMgr.saveToFile();
+      await logAudit(req, 'GLOBAL_EMERGENCY_STOP', 'mm_bots:all', { stoppedCount: runningBots.length });
       res.json({ success: true, stoppedCount: runningBots.length });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/mm/bots/:id/clone', requireAuth, (req: Request, res: Response) => {
+  router.post('/mm/bots/:id/clone', requireAuth, async (req: Request, res: Response) => {
     try {
-      const sourceBot = dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
+      const sourceBot = await dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [req.params.id]);
       if (!sourceBot) return res.status(404).json({ success: false, error: 'Source bot not found' });
 
       const newBotId = `bot_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const now = Date.now();
       const clonedName = `${sourceBot.name} (Clone)`;
 
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO mm_bots (
           id, name, strategy, account_id, api_key_id, target_market_symbol,
           mapping_config_json, depth_config_json, risk_profile_json, status,
@@ -1615,8 +1640,7 @@ export function createApiRouter(
         ]
       );
 
-      logAudit(req, 'CLONE_MM_BOT', `bot:${newBotId}`, { sourceBotId: req.params.id });
-      dbMgr.saveToFile();
+      await logAudit(req, 'CLONE_MM_BOT', `bot:${newBotId}`, { sourceBotId: req.params.id });
 
       res.json({ success: true, botId: newBotId, message: `Bot successfully cloned as ${clonedName}` });
     } catch (err: any) {
@@ -1627,7 +1651,7 @@ export function createApiRouter(
   router.get('/mm/fx-rate', async (_req: Request, res: Response) => {
     try {
       const now = Date.now();
-      const latestFx = dbMgr.queryOne<any>('SELECT * FROM fx_rates ORDER BY created_at DESC LIMIT 1');
+      const latestFx = await dbMgr.queryOne<any>('SELECT * FROM fx_rates ORDER BY created_at DESC LIMIT 1');
       if (latestFx && latestFx.source === 'MANUAL_ADMIN' && Number(latestFx.expires_at) > now) {
         return res.json({
           success: true,
@@ -1664,7 +1688,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/mm/fx-rate', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/mm/fx-rate', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const { rate, source, durationHours } = req.body;
       const numRate = Number(rate);
@@ -1674,7 +1698,7 @@ export function createApiRouter(
 
       const now = Date.now();
       const expiresAt = now + (durationHours || 24) * 3600000;
-      dbMgr.execute(
+      await dbMgr.execute(
         'INSERT INTO fx_rates (id, source, pair, rate, expires_at, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
         [`fx_${now}`, source || 'MANUAL_ADMIN', 'USDT/IDR', numRate, expiresAt, req.user!.userId, now]
       );
@@ -1684,8 +1708,7 @@ export function createApiRouter(
         mdProvider?.setFxRate(numRate, source || 'MANUAL_ADMIN', req.user!.userId);
       } catch {}
 
-      logAudit(req, 'SET_MANUAL_FX_RATE', 'USDT/IDR', { rate: numRate, source, expiresAt });
-      dbMgr.saveToFile();
+      await logAudit(req, 'SET_MANUAL_FX_RATE', 'USDT/IDR', { rate: numRate, source, expiresAt });
 
       res.json({ success: true, rate: numRate, expiresAt });
     } catch (err: any) {
@@ -1693,9 +1716,9 @@ export function createApiRouter(
     }
   });
 
-  router.get('/mm/cryptographic-audit', requireAuth, (req: Request, res: Response) => {
+  router.get('/mm/cryptographic-audit', requireAuth, async (_req: Request, res: Response) => {
     try {
-      const logs = dbMgr.query('SELECT * FROM cryptographic_audit_logs ORDER BY log_index DESC LIMIT 100');
+      const logs = await dbMgr.query('SELECT * FROM cryptographic_audit_logs ORDER BY log_index DESC LIMIT 100');
       res.json({ success: true, logs });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -1724,12 +1747,14 @@ export function createApiRouter(
     }
   });
 
-  router.get('/mm/workers/status', requireAuth, (_req: Request, res: Response) => {
+  router.get('/mm/workers/status', requireAuth, async (_req: Request, res: Response) => {
     try {
       const mdProvider = resolveMarketDataProvider();
-      const heartbeats = heartbeatService.listHeartbeats();
-      const queueStats = jobQueue.getQueueStats();
-      const outboxStats = outboxService.getStats();
+      const [heartbeats, queueStats, outboxStats] = await Promise.all([
+        heartbeatService.listHeartbeats(),
+        jobQueue.getQueueStats(),
+        outboxService.getStats(),
+      ]);
       if (mdProvider) {
         return res.json({
           success: true,
@@ -1764,33 +1789,38 @@ export function createApiRouter(
   // ==========================================
   // 11B. ADMIN WORKER & QUEUE ISOLATION TELEMETRY
   // ==========================================
-  router.get('/admin/workers/status', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
+  router.get('/admin/workers/status', requireAuth, requireRole('admin'), async (_req: Request, res: Response) => {
     try {
+      const [heartbeats, queueStats, outboxStats] = await Promise.all([
+        heartbeatService.listHeartbeats(),
+        jobQueue.getQueueStats(),
+        outboxService.getStats(),
+      ]);
       res.json({
         success: true,
-        heartbeats: heartbeatService.listHeartbeats(),
-        queueStats: jobQueue.getQueueStats(),
-        outboxStats: outboxService.getStats(),
+        heartbeats,
+        queueStats,
+        outboxStats,
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  router.get('/admin/workers/dead-letter', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.get('/admin/workers/dead-letter', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
       const limit = Number(req.query.limit || 100);
-      res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
+      res.json({ success: true, jobs: await jobQueue.listDeadLetterJobs(limit) });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  router.post('/admin/workers/dead-letter/:id/requeue', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  router.post('/admin/workers/dead-letter/:id/requeue', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
     try {
-      const job = jobQueue.requeueDeadLetterJob(req.params.id);
+      const job = await jobQueue.requeueDeadLetterJob(req.params.id);
       if (!job) return res.status(404).json({ success: false, error: 'Dead-letter job not found' });
-      logAudit(req, 'REQUEUE_DEAD_LETTER_JOB', `bjob:${req.params.id}`);
+      await logAudit(req, 'REQUEUE_DEAD_LETTER_JOB', `bjob:${req.params.id}`);
       res.json({ success: true, job });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err.message });

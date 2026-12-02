@@ -1,0 +1,37 @@
+-- 0002_indexes_and_constraints.down.sql
+
+DROP INDEX IF EXISTS idx_outbox_pending;
+DROP INDEX IF EXISTS idx_worker_heartbeats_role;
+DROP INDEX IF EXISTS idx_bot_jobs_bot;
+DROP INDEX IF EXISTS idx_bot_jobs_claim;
+DROP INDEX IF EXISTS idx_vol_bot_cfg_hist;
+DROP INDEX IF EXISTS idx_vol_bot_sim_bot;
+DROP INDEX IF EXISTS idx_vol_bot_logs_bot;
+DROP INDEX IF EXISTS idx_vol_bot_trades_bot;
+DROP INDEX IF EXISTS idx_vol_bot_orders_bot;
+DROP INDEX IF EXISTS idx_vol_bots_pair_env;
+DROP INDEX IF EXISTS idx_vol_bots_status;
+DROP INDEX IF EXISTS idx_vol_bots_owner;
+DROP INDEX IF EXISTS idx_mm_bots_account;
+DROP INDEX IF EXISTS idx_asset_networks_asset;
+DROP INDEX IF EXISTS idx_listing_events_listing;
+DROP INDEX IF EXISTS idx_listings_status;
+DROP INDEX IF EXISTS idx_listings_market;
+DROP INDEX IF EXISTS idx_crypto_audit_idx;
+DROP INDEX IF EXISTS idx_audit_logs_ts;
+DROP INDEX IF EXISTS idx_api_keys_user;
+DROP INDEX IF EXISTS idx_withdrawals_pending;
+DROP INDEX IF EXISTS idx_withdrawals_user_created;
+DROP INDEX IF EXISTS idx_crypto_addresses_user;
+DROP INDEX IF EXISTS idx_engine_events_pair;
+DROP INDEX IF EXISTS idx_trades_taker_order;
+DROP INDEX IF EXISTS idx_trades_maker_order;
+DROP INDEX IF EXISTS idx_trades_pair_ts;
+DROP INDEX IF EXISTS idx_orders_active_book;
+DROP INDEX IF EXISTS idx_orders_user_created;
+DROP INDEX IF EXISTS idx_orders_pair_status;
+DROP INDEX IF EXISTS idx_ledger_entries_account_ts;
+DROP INDEX IF EXISTS idx_ledger_entries_tx;
+DROP INDEX IF EXISTS idx_ledger_acc_user_asset;
+DROP INDEX IF EXISTS idx_sessions_revoked_expiry;
+DROP INDEX IF EXISTS idx_sessions_user_id;

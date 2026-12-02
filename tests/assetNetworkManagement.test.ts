@@ -227,7 +227,7 @@ describe('Asset & Network Management System (Hybrid Simulation & On-Chain Archit
       await dbMgr.initialize();
       await runMigrations(dbMgr);
 
-      const rows = dbMgr.query<any>('SELECT * FROM assets');
+      const rows = await dbMgr.query<any>('SELECT * FROM assets');
       const symbols = rows.map((r) => r.symbol);
 
       expect(symbols).toContain('IDR');
@@ -245,7 +245,7 @@ describe('Asset & Network Management System (Hybrid Simulation & On-Chain Archit
       await dbMgr.initialize();
       await runMigrations(dbMgr);
 
-      const usdtNetworks = dbMgr.query<any>(
+      const usdtNetworks = await dbMgr.query<any>(
         'SELECT an.* FROM asset_networks an JOIN assets a ON an.asset_id = a.id WHERE a.symbol = ?',
         ['USDT']
       );

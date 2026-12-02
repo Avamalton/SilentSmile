@@ -27,11 +27,13 @@ export class MetricsCollector {
     return this.eventLoopMonitor.sample();
   }
 
-  public getHealth(): Record<string, any> {
+  public async getHealth(): Promise<Record<string, any>> {
     const telemetry = this.eventLoopMonitor.sample();
     let dbStatus = 'healthy';
+    let pgSnapshot: Awaited<ReturnType<DatabaseManager['getPgMonitoringSnapshot']>> | null = null;
     try {
-      this.dbMgr.queryOne('SELECT 1');
+      await this.dbMgr.queryOne('SELECT 1');
+      pgSnapshot = await this.dbMgr.getPgMonitoringSnapshot();
     } catch {
       dbStatus = 'unhealthy';
     }
@@ -40,7 +42,11 @@ export class MetricsCollector {
     let queueStats: Record<string, any> = {};
     let outboxStats: Record<string, any> = {};
     try {
-      const heartbeats = this.heartbeatService.listHeartbeats();
+      const [heartbeats, qStats, oStats] = await Promise.all([
+        this.heartbeatService.listHeartbeats(),
+        this.jobQueue.getQueueStats(),
+        this.outboxService.getStats(),
+      ]);
       const activeWorkers = heartbeats.filter((w) => w.status !== 'STOPPED' && !w.isStale).length;
       const staleWorkers = heartbeats.filter((w) => w.isStale).length;
       workersSummary = {
@@ -60,11 +66,14 @@ export class MetricsCollector {
           ageMs: w.ageMs,
         })),
       };
-      queueStats = this.jobQueue.getQueueStats();
-      outboxStats = this.outboxService.getStats();
+      queueStats = qStats;
+      outboxStats = oStats;
     } catch {
       // Tables may not be migrated yet in early boot
     }
+
+    const poolStats = pgSnapshot?.poolStats || this.dbMgr.getPoolStats();
+    const slowQueries = pgSnapshot?.slowQueries || this.dbMgr.getRecentSlowQueries();
 
     return {
       status: dbStatus === 'healthy' ? 'UP' : 'DOWN',
@@ -73,6 +82,20 @@ export class MetricsCollector {
       uptimeSeconds: Math.floor((Date.now() - MetricsCollector.startTime) / 1000),
       timestamp: new Date().toISOString(),
       database: dbStatus,
+      postgresql: {
+        driver: poolStats.driver,
+        environment: poolStats.environment,
+        databaseName: poolStats.databaseName,
+        version: pgSnapshot?.pgVersion || 'PostgreSQL 16',
+        activeConnections: pgSnapshot?.activeConnections ?? 1,
+        waitingLocks: pgSnapshot?.waitingLocks ?? 0,
+        criticalPool: poolStats.criticalPool,
+        workerPool: poolStats.workerPool,
+        metrics: poolStats.metrics,
+        recentSlowQueriesCount: slowQueries.length,
+        recentSlowQueries: slowQueries.slice(-5),
+        tableHealth: (pgSnapshot?.tableHealth || []).slice(0, 10),
+      },
       cpuPct: telemetry.cpuPct,
       eventLoop: {
         lagMeanMs: telemetry.eventLoopLagMeanMs,
@@ -93,7 +116,7 @@ export class MetricsCollector {
   /**
    * Generates Prometheus exposition format (text/plain) metrics
    */
-  public getPrometheusMetrics(): string {
+  public async getPrometheusMetrics(): Promise<string> {
     const lines: string[] = [];
     const uptime = Math.floor((Date.now() - MetricsCollector.startTime) / 1000);
     const telemetry = this.eventLoopMonitor.sample();
@@ -118,45 +141,85 @@ export class MetricsCollector {
     lines.push('# TYPE process_memory_rss_mb gauge');
     lines.push(`process_memory_rss_mb ${telemetry.memoryRssMb}`);
 
-    // Total orders count
-    const ordersCount = this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM orders');
+    const now = Date.now();
+    const [ordersCount, tradesCount, openOrdersCount, ledgerCount, sessionsCount] = await Promise.all([
+      this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM orders').catch(() => null),
+      this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM trades').catch(() => null),
+      this.dbMgr
+        .queryOne<{ count: number }>(`SELECT COUNT(*) as count FROM orders WHERE status IN ('NEW', 'PARTIALLY_FILLED')`)
+        .catch(() => null),
+      this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM ledger_transactions').catch(() => null),
+      this.dbMgr
+        .queryOne<{ count: number }>(`SELECT COUNT(*) as count FROM user_sessions WHERE is_revoked = 0 AND expires_at > ?`, [now])
+        .catch(() => null),
+    ]);
+
     lines.push('# HELP exchange_orders_total Total number of orders placed.');
     lines.push('# TYPE exchange_orders_total counter');
-    lines.push(`exchange_orders_total ${ordersCount?.count || 0}`);
+    lines.push(`exchange_orders_total ${Number(ordersCount?.count || 0)}`);
 
-    // Total trades count
-    const tradesCount = this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM trades');
     lines.push('# HELP exchange_trades_total Total number of executed trades.');
     lines.push('# TYPE exchange_trades_total counter');
-    lines.push(`exchange_trades_total ${tradesCount?.count || 0}`);
+    lines.push(`exchange_trades_total ${Number(tradesCount?.count || 0)}`);
 
-    // Open orders gauge
-    const openOrdersCount = this.dbMgr.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM orders WHERE status IN ('NEW', 'PARTIALLY_FILLED')`
-    );
     lines.push('# HELP exchange_open_orders Total currently active open orders in matching book.');
     lines.push('# TYPE exchange_open_orders gauge');
-    lines.push(`exchange_open_orders ${openOrdersCount?.count || 0}`);
+    lines.push(`exchange_open_orders ${Number(openOrdersCount?.count || 0)}`);
 
-    // Ledger transactions count
-    const ledgerCount = this.dbMgr.queryOne<{ count: number }>('SELECT COUNT(*) as count FROM ledger_transactions');
     lines.push('# HELP exchange_ledger_transactions_total Total immutable ledger double-entry transactions.');
     lines.push('# TYPE exchange_ledger_transactions_total counter');
-    lines.push(`exchange_ledger_transactions_total ${ledgerCount?.count || 0}`);
+    lines.push(`exchange_ledger_transactions_total ${Number(ledgerCount?.count || 0)}`);
 
-    // Active sessions gauge
-    const now = Date.now();
-    const sessionsCount = this.dbMgr.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM user_sessions WHERE is_revoked = 0 AND expires_at > ?`,
-      [now]
-    );
     lines.push('# HELP exchange_active_sessions Currently active user sessions.');
     lines.push('# TYPE exchange_active_sessions gauge');
-    lines.push(`exchange_active_sessions ${sessionsCount?.count || 0}`);
+    lines.push(`exchange_active_sessions ${Number(sessionsCount?.count || 0)}`);
+
+    // Phase 2 PostgreSQL Pool, Lock & Transaction Metrics
+    try {
+      const pgSnap = await this.dbMgr.getPgMonitoringSnapshot();
+      const ps = pgSnap.poolStats;
+      lines.push('# HELP pg_pool_active Active checked-out PostgreSQL connections by lane.');
+      lines.push('# TYPE pg_pool_active gauge');
+      lines.push(`pg_pool_active{lane="critical"} ${ps.criticalPool.active}`);
+      lines.push(`pg_pool_active{lane="worker"} ${ps.workerPool.active}`);
+
+      lines.push('# HELP pg_pool_waiting Waiting callers in PostgreSQL pool queue by lane.');
+      lines.push('# TYPE pg_pool_waiting gauge');
+      lines.push(`pg_pool_waiting{lane="critical"} ${ps.criticalPool.waiting}`);
+      lines.push(`pg_pool_waiting{lane="worker"} ${ps.workerPool.waiting}`);
+
+      lines.push('# HELP pg_slow_queries_total Queries exceeding slow threshold.');
+      lines.push('# TYPE pg_slow_queries_total counter');
+      lines.push(`pg_slow_queries_total ${ps.metrics.slowQueriesCount}`);
+
+      lines.push('# HELP pg_deadlock_retries_total Total PostgreSQL deadlock retries (SQLSTATE 40P01).');
+      lines.push('# TYPE pg_deadlock_retries_total counter');
+      lines.push(`pg_deadlock_retries_total ${ps.metrics.deadlockRetriesCount}`);
+
+      lines.push('# HELP pg_serialization_retries_total Total PostgreSQL serialization retries (SQLSTATE 40001).');
+      lines.push('# TYPE pg_serialization_retries_total counter');
+      lines.push(`pg_serialization_retries_total ${ps.metrics.serializationRetriesCount}`);
+
+      lines.push('# HELP pg_tx_committed_total Committed PostgreSQL transactions.');
+      lines.push('# TYPE pg_tx_committed_total counter');
+      lines.push(`pg_tx_committed_total ${ps.metrics.txCommittedCount}`);
+
+      lines.push('# HELP pg_tx_rolled_back_total Rolled-back PostgreSQL transactions.');
+      lines.push('# TYPE pg_tx_rolled_back_total counter');
+      lines.push(`pg_tx_rolled_back_total ${ps.metrics.txRolledBackCount}`);
+
+      lines.push('# HELP pg_stat_activity_active Active connections in pg_stat_activity.');
+      lines.push('# TYPE pg_stat_activity_active gauge');
+      lines.push(`pg_stat_activity_active ${pgSnap.activeConnections}`);
+
+      lines.push('# HELP pg_stat_activity_waiting_locks Connections waiting on locks in pg_stat_activity.');
+      lines.push('# TYPE pg_stat_activity_waiting_locks gauge');
+      lines.push(`pg_stat_activity_waiting_locks ${pgSnap.waitingLocks}`);
+    } catch {}
 
     // Phase 1 Bot Queue & Worker Telemetry
     try {
-      const q = this.jobQueue.getQueueStats(now);
+      const q = await this.jobQueue.getQueueStats(now);
       lines.push('# HELP bot_queue_active_depth Number of PENDING + CLAIMED + RUNNING bot jobs.');
       lines.push('# TYPE bot_queue_active_depth gauge');
       lines.push(`bot_queue_active_depth ${q.activeDepth}`);
@@ -169,7 +232,7 @@ export class MetricsCollector {
       lines.push('# TYPE bot_queue_utilization_pct gauge');
       lines.push(`bot_queue_utilization_pct ${q.utilizationPct}`);
 
-      const workers = this.heartbeatService.listHeartbeats(now);
+      const workers = await this.heartbeatService.listHeartbeats(now);
       const activeWorkers = workers.filter((w) => w.status !== 'STOPPED' && !w.isStale).length;
       const staleWorkers = workers.filter((w) => w.isStale).length;
 

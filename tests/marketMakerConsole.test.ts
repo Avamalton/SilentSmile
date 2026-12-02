@@ -440,9 +440,7 @@ describe('SilentSmile Market Maker Console — Master Test Suite', () => {
   });
 
   describe('6. Base Asset Management & Creation with Database Integration', () => {
-    it('creates a new base asset with complete tokenomics and stores it in the database', () => {
-      const db = DatabaseManager.getInstance();
-
+    it('creates a new base asset with complete tokenomics and stores it in the database', async () => {
       // Create new base asset
       const newAsset = {
         symbol: 'SMILE',
@@ -468,8 +466,8 @@ describe('SilentSmile Market Maker Console — Master Test Suite', () => {
         status: 'ACTIVE' as const,
       };
 
-      // Insert via SQLite database manager
-      dbMgr.execute(
+      // Insert via PostgreSQL database manager
+      await dbMgr.execute(
         `INSERT INTO assets (
           id, symbol, name, decimals, category, color,
           deposit_enabled, withdrawal_enabled, primary_chain, token_standard,
@@ -511,17 +509,17 @@ describe('SilentSmile Market Maker Console — Master Test Suite', () => {
       );
 
       // Verify query returns full tokenomics
-      const queried = dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', ['SMILE']);
+      const queried = await dbMgr.queryOne<any>('SELECT * FROM assets WHERE symbol = ?', ['SMILE']);
       expect(queried).toBeDefined();
       expect(queried?.symbol).toBe('SMILE');
       expect(queried?.name).toBe('SilentSmile Ecosystem Token');
-      expect(queried?.total_supply).toBe(100000000);
-      expect(queried?.max_supply).toBe(100000000);
-      expect(queried?.circulating_supply).toBe(25000000);
+      expect(Number(queried?.total_supply)).toBe(100000000);
+      expect(Number(queried?.max_supply)).toBe(100000000);
+      expect(Number(queried?.circulating_supply)).toBe(25000000);
       expect(queried?.contract_address).toBe('0x71C8000000000000000000000000000000000099');
       expect(queried?.primary_chain).toBe('Ethereum');
       expect(queried?.token_standard).toBe('ERC-20');
-      expect(queried?.initial_price).toBe(5000);
+      expect(Number(queried?.initial_price)).toBe(5000);
     });
 
     it('AssetNetworkService seamlessly handles base asset retrieval and default networks', () => {

@@ -32,9 +32,9 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
 
   it('maintains strict price-time priority in order book', async () => {
     // Deposit funds for sellers
-    ledger.deposit('usr_seller1', 'BTC', 100000000, 'dep_s1');
-    ledger.deposit('usr_seller2', 'BTC', 100000000, 'dep_s2');
-    ledger.deposit('usr_seller3', 'BTC', 100000000, 'dep_s3');
+    await ledger.deposit('usr_seller1', 'BTC', 100000000, 'dep_s1');
+    await ledger.deposit('usr_seller2', 'BTC', 100000000, 'dep_s2');
+    await ledger.deposit('usr_seller3', 'BTC', 100000000, 'dep_s3');
 
     // Place 3 sell limit orders:
     // S1 at 1,500,000,000 IDR (t1)
@@ -77,7 +77,7 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
 
   it('executes partial fills and completes orders across multiple price levels', async () => {
     // Seller 1 sells 0.05 BTC at 1,400,000,000 IDR
-    ledger.deposit('usr_seller1', 'BTC', 5000000, 'dep_s1_part');
+    await ledger.deposit('usr_seller1', 'BTC', 5000000, 'dep_s1_part');
     await engine.submitOrder({
       userId: 'usr_seller1',
       side: 'SELL',
@@ -87,7 +87,7 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
     });
 
     // Seller 2 sells 0.05 BTC at 1,420,000,000 IDR
-    ledger.deposit('usr_seller2', 'BTC', 5000000, 'dep_s2_part');
+    await ledger.deposit('usr_seller2', 'BTC', 5000000, 'dep_s2_part');
     await engine.submitOrder({
       userId: 'usr_seller2',
       side: 'SELL',
@@ -98,7 +98,7 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
 
     // Buyer places limit order to buy 0.08 BTC at up to 1,420,000,000 IDR
     // Total cost locked: (1,420,000,000 * 8,000,000) / 10^8 = 113,600,000 IDR
-    ledger.deposit('usr_buyer', 'IDR', 200000000, 'dep_buyer_sweep');
+    await ledger.deposit('usr_buyer', 'IDR', 200000000, 'dep_buyer_sweep');
 
     const result = await engine.submitOrder({
       userId: 'usr_buyer',
@@ -123,14 +123,14 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
     expect(engine.book.asks[0].remainingAmount).toBe(2000000);
 
     // Verify ledger integrity
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
   });
 
   it('enforces Self-Trade Prevention (STP) to prevent wash trading', async () => {
     // User Alice places sell order
-    ledger.deposit('usr_alice', 'BTC', 10000000, 'dep_stp_btc');
-    ledger.deposit('usr_alice', 'IDR', 200000000, 'dep_stp_idr');
+    await ledger.deposit('usr_alice', 'BTC', 10000000, 'dep_stp_btc');
+    await ledger.deposit('usr_alice', 'IDR', 200000000, 'dep_stp_idr');
 
     await engine.submitOrder({
       userId: 'usr_alice',
@@ -157,12 +157,12 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
     expect(engine.book.asks.length).toBe(0);
 
     // Verify ledger integrity after STP
-    const audit = ledger.verifyLedgerIntegrity();
+    const audit = await ledger.verifyLedgerIntegrity();
     expect(audit.isValid).toBe(true);
   });
 
   it('persists event sourcing logs for deterministic replay and recovery', async () => {
-    ledger.deposit('usr_rec_seller', 'BTC', 20000000, 'dep_rec');
+    await ledger.deposit('usr_rec_seller', 'BTC', 20000000, 'dep_rec');
     await engine.submitOrder({
       userId: 'usr_rec_seller',
       side: 'SELL',
@@ -172,7 +172,7 @@ describe('Matching Engine with Price-Time Priority & STP', () => {
     });
 
     // Check events table in DB
-    const events = dbMgr.query('SELECT * FROM engine_events WHERE pair_id = ?', ['BTC/IDR']);
+    const events = await dbMgr.query('SELECT * FROM engine_events WHERE pair_id = ?', ['BTC/IDR']);
     expect(events.length).toBeGreaterThanOrEqual(1);
     expect(events[0].event_type).toBe('ORDER_ACCEPTED');
 

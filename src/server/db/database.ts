@@ -1,157 +1,121 @@
-import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
-import fs from 'node:fs';
-import path from 'node:path';
+import { PoolLane, ResolvedPgConnectionPlan } from './pg/envIsolation';
+import { PgPoolManager, PgPoolStats, PgTransactionOptions, SlowQueryRecord } from './pg/pgPoolManager';
 
 export class DatabaseManager {
   private static instance: DatabaseManager | null = null;
-  private db: SqlJsDatabase | null = null;
-  private dbFilePath: string;
-  private inTransaction: boolean = false;
+  private poolMgr: PgPoolManager;
 
-  private constructor(dbFilePath?: string) {
-    this.dbFilePath = dbFilePath || path.resolve(process.cwd(), 'data', 'silentsmile.db');
+  private constructor(storageOverride?: string, options?: { freshInstance?: boolean }) {
+    this.poolMgr = new PgPoolManager({
+      storageOverride,
+      freshInstance: options?.freshInstance,
+    });
   }
 
-  public static getInstance(dbFilePath?: string): DatabaseManager {
+  public static getInstance(storageOverride?: string): DatabaseManager {
     if (!DatabaseManager.instance) {
-      DatabaseManager.instance = new DatabaseManager(dbFilePath);
+      DatabaseManager.instance = new DatabaseManager(storageOverride);
     }
     return DatabaseManager.instance;
   }
 
-  public static createIsolated(dbFilePath?: string): DatabaseManager {
-    return new DatabaseManager(dbFilePath || ':memory:');
+  public static createIsolated(storageOverride?: string, options?: { freshInstance?: boolean }): DatabaseManager {
+    return new DatabaseManager(storageOverride || ':memory:', options);
   }
 
-  public static resetInstance(): void {
+  public static async resetInstance(): Promise<void> {
     if (DatabaseManager.instance) {
-      DatabaseManager.instance.close();
+      await DatabaseManager.instance.close();
       DatabaseManager.instance = null;
     }
   }
 
-  public async initialize(): Promise<SqlJsDatabase> {
-    if (this.db) {
-      return this.db;
-    }
-
-    const SQL = await initSqlJs();
-    const dataDir = path.dirname(this.dbFilePath);
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-
-    if (this.dbFilePath !== ':memory:' && fs.existsSync(this.dbFilePath)) {
-      const fileBuffer = fs.readFileSync(this.dbFilePath);
-      this.db = new SQL.Database(fileBuffer);
-    } else {
-      this.db = new SQL.Database();
-      if (this.dbFilePath !== ':memory:') {
-        this.saveToFile();
-      }
-    }
-
-    return this.db;
+  public async initialize(): Promise<void> {
+    await this.poolMgr.initialize();
   }
 
-  public getDb(): SqlJsDatabase {
-    if (!this.db) {
-      throw new Error('Database not initialized. Call initialize() first.');
-    }
-    return this.db;
+  public isInitialized(): boolean {
+    return this.poolMgr.isInitialized();
   }
 
-  public saveToFile(): void {
-    if (!this.db || this.dbFilePath === ':memory:') return;
-    try {
-      const data = this.db.export();
-      const buffer = Buffer.from(data);
-      const tempPath = `${this.dbFilePath}.tmp`;
-      fs.writeFileSync(tempPath, buffer);
-      fs.renameSync(tempPath, this.dbFilePath);
-    } catch (err) {
-      console.error('Failed to persist database to file:', err);
-    }
+  public getConnectionPlan(): ResolvedPgConnectionPlan {
+    return this.poolMgr.plan;
   }
 
   /**
-   * Executes parameterized SELECT query and returns array of objects
+   * Compatibility no-op: PostgreSQL commits changes durably inside queries/transactions.
    */
-  public query<T = any>(sql: string, params: any[] = []): T[] {
-    const db = this.getDb();
-    const stmt = db.prepare(sql);
-    try {
-      stmt.bind(params);
-      const results: T[] = [];
-      while (stmt.step()) {
-        results.push(stmt.getAsObject() as T);
-      }
-      return results;
-    } finally {
-      stmt.free();
-    }
+  public saveToFile(): void {
+    // Durable persistence is handled natively by PostgreSQL ACID commits.
+  }
+
+  /**
+   * Executes parameterized SELECT query and returns array of rows
+   */
+  public async query<T = any>(sql: string, params: any[] = [], lane: PoolLane = 'critical'): Promise<T[]> {
+    return this.poolMgr.query<T>(sql, params, lane);
   }
 
   /**
    * Executes parameterized SELECT returning a single row or null
    */
-  public queryOne<T = any>(sql: string, params: any[] = []): T | null {
-    const rows = this.query<T>(sql, params);
-    return rows.length > 0 ? rows[0] : null;
+  public async queryOne<T = any>(sql: string, params: any[] = [], lane: PoolLane = 'critical'): Promise<T | null> {
+    return this.poolMgr.queryOne<T>(sql, params, lane);
   }
 
   /**
    * Executes parameterized INSERT/UPDATE/DELETE statement
    */
-  public execute(sql: string, params: any[] = []): void {
-    const db = this.getDb();
-    db.run(sql, params);
-    if (!this.inTransaction) {
-      this.saveToFile();
-    }
+  public async execute(
+    sql: string,
+    params: any[] = [],
+    lane: PoolLane = 'critical'
+  ): Promise<{ rowCount: number; rows: any[] }> {
+    return this.poolMgr.execute(sql, params, lane);
   }
 
   /**
-   * Executes multiple statements in a single atomic transaction.
-   * Automatically rolls back on exception.
+   * Executes raw SQL DDL/migration scripts (used strictly by versioned migrations/restore)
    */
-  public runInTransaction<T>(action: () => T): T {
-    const db = this.getDb();
-    if (this.inTransaction) {
-      // Nested transaction: execute within current context
-      return action();
-    }
-
-    this.inTransaction = true;
-    db.run('BEGIN TRANSACTION');
-    try {
-      const result = action();
-      db.run('COMMIT');
-      this.saveToFile();
-      return result;
-    } catch (err) {
-      try {
-        db.run('ROLLBACK');
-      } catch (rollbackErr) {
-        console.error('Failed to rollback transaction:', rollbackErr);
-      }
-      throw err;
-    } finally {
-      this.inTransaction = false;
-    }
+  public async execScript(sql: string): Promise<void> {
+    await this.poolMgr.execScript(sql);
   }
 
-  public transaction<T>(action: () => T): T {
-    return this.runInTransaction(action);
+  /**
+   * Executes multiple statements inside an atomic PostgreSQL transaction
+   * with dedicated pooled client checkout, isolation level, timeouts, and deadlock retry.
+   */
+  public async runInTransaction<T>(
+    action: () => Promise<T> | T,
+    options?: PgTransactionOptions
+  ): Promise<T> {
+    return this.poolMgr.runInTransaction(action, options);
   }
 
-  public close(): void {
-    if (this.db) {
-      this.saveToFile();
-      this.db.close();
-      this.db = null;
+  public async transaction<T>(
+    action: () => Promise<T> | T,
+    options?: PgTransactionOptions
+  ): Promise<T> {
+    return this.runInTransaction(action, options);
+  }
+
+  public getPoolStats(): PgPoolStats {
+    return this.poolMgr.getPoolStats();
+  }
+
+  public getRecentSlowQueries(): SlowQueryRecord[] {
+    return this.poolMgr.getRecentSlowQueries();
+  }
+
+  public async getPgMonitoringSnapshot() {
+    return this.poolMgr.getPgMonitoringSnapshot();
+  }
+
+  public async close(): Promise<void> {
+    await this.poolMgr.close();
+    if (DatabaseManager.instance === this) {
+      DatabaseManager.instance = null;
     }
-    DatabaseManager.instance = null;
   }
 }
 

@@ -46,12 +46,8 @@ export interface BotJobQueueOptions {
 }
 
 /**
- * Durable SQL-backed Bot Job Queue supporting:
- * - Idempotency keys (prevents duplicate execution across restarts & retries)
- * - Bounded queue depth with explicit backpressure
- * - Lease-based claiming (`locked_until`) so crashed workers never stall jobs forever
- * - Exponential backoff retries & permanent `DEAD_LETTER` state
- * - Clean job release on graceful shutdown
+ * Durable PostgreSQL-backed Bot Job Queue running on the isolated `worker` pool lane.
+ * Uses `SELECT ... FOR UPDATE SKIP LOCKED` to claim jobs without lock contention.
  */
 export class BotJobQueueService {
   private dbMgr: DatabaseManager;
@@ -75,24 +71,25 @@ export class BotJobQueueService {
     );
   }
 
-  public enqueueJob(
+  public async enqueueJob(
     input: EnqueueBotJobInput,
     nowMs: number = Date.now()
-  ): { job: BotJobRow; deduplicated: boolean } {
-    // 1. Strict idempotency deduplication BEFORE backpressure check
-    const existing = this.dbMgr.queryOne<BotJobRow>(
+  ): Promise<{ job: BotJobRow; deduplicated: boolean }> {
+    const existing = await this.dbMgr.queryOne<BotJobRow>(
       'SELECT * FROM bot_jobs WHERE idempotency_key = ?',
-      [input.idempotencyKey]
+      [input.idempotencyKey],
+      'worker'
     );
     if (existing) {
       return { job: existing, deduplicated: true };
     }
 
-    // 2. Enforce bounded queue backpressure
-    const activeRow = this.dbMgr.queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status IN ('PENDING', 'CLAIMED', 'RUNNING')"
+    const activeRow = await this.dbMgr.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status IN ('PENDING', 'CLAIMED', 'RUNNING')",
+      [],
+      'worker'
     );
-    const activeDepth = activeRow?.cnt || 0;
+    const activeDepth = Number(activeRow?.cnt || 0);
     if (activeDepth >= this.maxQueueDepth) {
       throw new QueueBackpressureError(activeDepth, this.maxQueueDepth);
     }
@@ -101,7 +98,7 @@ export class BotJobQueueService {
     const maxRetries = Math.max(0, input.maxRetries ?? 3);
     const nextRunAt = input.runAtMs ?? nowMs;
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO bot_jobs (
         id, bot_id, bot_type, user_id, environment, idempotency_key,
         status, priority, payload_json, retry_count, max_retries,
@@ -121,109 +118,155 @@ export class BotJobQueueService {
         nextRunAt,
         nowMs,
         nowMs,
-      ]
+      ],
+      'worker'
     );
 
-    const created = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [id]);
+    const created = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [id],
+      'worker'
+    );
     if (!created) {
       throw new Error('Failed to persist bot job');
     }
     return { job: created, deduplicated: false };
   }
 
-  public claimNextJobs(
+  public async claimNextJobs(
     workerId: string,
     limit: number = 1,
     leaseMs: number = this.defaultLeaseMs,
     botTypes?: BotJobType[],
     nowMs: number = Date.now()
-  ): BotJobRow[] {
+  ): Promise<BotJobRow[]> {
     const safeLimit = Math.max(1, Math.min(50, limit));
     const lockUntil = nowMs + Math.max(100, leaseMs);
 
-    return this.dbMgr.runInTransaction(() => {
-      let sql = `
-        SELECT * FROM bot_jobs
-        WHERE status = 'PENDING'
-          AND next_run_at <= ?
-      `;
-      const params: any[] = [nowMs];
+    return this.dbMgr.runInTransaction(
+      async () => {
+        let sql = `
+          SELECT * FROM bot_jobs
+          WHERE status = 'PENDING'
+            AND next_run_at <= ?
+        `;
+        const params: any[] = [nowMs];
 
-      if (botTypes && botTypes.length > 0) {
-        const placeholders = botTypes.map(() => '?').join(',');
-        sql += ` AND bot_type IN (${placeholders})`;
-        params.push(...botTypes);
-      }
-
-      sql += ` ORDER BY priority ASC, next_run_at ASC, created_at ASC LIMIT ?`;
-      params.push(safeLimit);
-
-      const candidates = this.dbMgr.query<BotJobRow>(sql, params);
-      const claimed: BotJobRow[] = [];
-
-      for (const job of candidates) {
-        this.dbMgr.execute(
-          `UPDATE bot_jobs
-           SET status = 'CLAIMED',
-               worker_id = ?,
-               locked_until = ?,
-               updated_at = ?
-           WHERE id = ? AND status = 'PENDING'`,
-          [workerId, lockUntil, nowMs, job.id]
-        );
-
-        const refreshed = this.dbMgr.queryOne<BotJobRow>(
-          "SELECT * FROM bot_jobs WHERE id = ? AND worker_id = ? AND status = 'CLAIMED'",
-          [job.id, workerId]
-        );
-        if (refreshed) {
-          claimed.push(refreshed);
+        if (botTypes && botTypes.length > 0) {
+          const placeholders = botTypes.map(() => '?').join(',');
+          sql += ` AND bot_type IN (${placeholders})`;
+          params.push(...botTypes);
         }
-      }
 
-      return claimed;
-    });
+        sql += ` ORDER BY priority ASC, next_run_at ASC, created_at ASC LIMIT ? FOR UPDATE SKIP LOCKED`;
+        params.push(safeLimit);
+
+        const candidates = await this.dbMgr.query<BotJobRow>(sql, params, 'worker');
+        const claimed: BotJobRow[] = [];
+
+        for (const job of candidates) {
+          await this.dbMgr.execute(
+            `UPDATE bot_jobs
+             SET status = 'CLAIMED',
+                 worker_id = ?,
+                 locked_until = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'PENDING'`,
+            [workerId, lockUntil, nowMs, job.id],
+            'worker'
+          );
+
+          const refreshed = await this.dbMgr.queryOne<BotJobRow>(
+            "SELECT * FROM bot_jobs WHERE id = ? AND worker_id = ? AND status = 'CLAIMED'",
+            [job.id, workerId],
+            'worker'
+          );
+          if (refreshed) {
+            claimed.push(refreshed);
+          }
+        }
+
+        return claimed;
+      },
+      { lane: 'worker', maxRetries: 2 }
+    );
   }
 
-  public markRunning(jobId: string, workerId: string, leaseMs: number = this.defaultLeaseMs, nowMs: number = Date.now()): boolean {
+  public async markRunning(
+    jobId: string,
+    workerId: string,
+    leaseMs: number = this.defaultLeaseMs,
+    nowMs: number = Date.now()
+  ): Promise<boolean> {
     const lockUntil = nowMs + Math.max(100, leaseMs);
-    const current = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
-    if (!current || current.worker_id !== workerId || !['CLAIMED', 'RUNNING'].includes(current.status)) {
+    const current = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [jobId],
+      'worker'
+    );
+    if (
+      !current ||
+      current.worker_id !== workerId ||
+      !['CLAIMED', 'RUNNING'].includes(current.status)
+    ) {
       return false;
     }
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'RUNNING',
            locked_until = ?,
            started_at = COALESCE(started_at, ?),
            updated_at = ?
        WHERE id = ? AND worker_id = ?`,
-      [lockUntil, nowMs, nowMs, jobId, workerId]
+      [lockUntil, nowMs, nowMs, jobId, workerId],
+      'worker'
     );
     return true;
   }
 
-  public extendLease(jobId: string, workerId: string, extendMs: number = this.defaultLeaseMs, nowMs: number = Date.now()): boolean {
-    const current = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
-    if (!current || current.worker_id !== workerId || !['CLAIMED', 'RUNNING'].includes(current.status)) {
+  public async extendLease(
+    jobId: string,
+    workerId: string,
+    extendMs: number = this.defaultLeaseMs,
+    nowMs: number = Date.now()
+  ): Promise<boolean> {
+    const current = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [jobId],
+      'worker'
+    );
+    if (
+      !current ||
+      current.worker_id !== workerId ||
+      !['CLAIMED', 'RUNNING'].includes(current.status)
+    ) {
       return false;
     }
     const newLock = nowMs + Math.max(100, extendMs);
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       'UPDATE bot_jobs SET locked_until = ?, updated_at = ? WHERE id = ? AND worker_id = ?',
-      [newLock, nowMs, jobId, workerId]
+      [newLock, nowMs, jobId, workerId],
+      'worker'
     );
     return true;
   }
 
-  public completeJob(jobId: string, workerId: string, nowMs: number = Date.now()): BotJobRow | null {
-    const current = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+  public async completeJob(
+    jobId: string,
+    workerId: string,
+    nowMs: number = Date.now()
+  ): Promise<BotJobRow | null> {
+    const current = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [jobId],
+      'worker'
+    );
     if (!current || current.worker_id !== workerId) {
       return current;
     }
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'COMPLETED',
            locked_until = NULL,
@@ -231,28 +274,33 @@ export class BotJobQueueService {
            failure_reason = NULL,
            updated_at = ?
        WHERE id = ? AND worker_id = ?`,
-      [nowMs, nowMs, jobId, workerId]
+      [nowMs, nowMs, jobId, workerId],
+      'worker'
     );
-    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId], 'worker');
   }
 
-  public failJob(
+  public async failJob(
     jobId: string,
     workerId: string,
     reason: string,
     retryDelayMs: number = this.baseRetryDelayMs,
     nowMs: number = Date.now()
-  ): BotJobRow | null {
-    const current = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+  ): Promise<BotJobRow | null> {
+    const current = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [jobId],
+      'worker'
+    );
     if (!current || current.worker_id !== workerId) {
       return current;
     }
 
-    const nextRetry = current.retry_count + 1;
-    const exhausted = nextRetry > current.max_retries;
+    const nextRetry = Number(current.retry_count) + 1;
+    const exhausted = nextRetry > Number(current.max_retries);
 
     if (exhausted) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE bot_jobs
          SET status = 'DEAD_LETTER',
              retry_count = ?,
@@ -261,11 +309,12 @@ export class BotJobQueueService {
              failure_reason = ?,
              updated_at = ?
          WHERE id = ?`,
-        [nextRetry, nowMs, reason, nowMs, jobId]
+        [nextRetry, nowMs, reason, nowMs, jobId],
+        'worker'
       );
     } else {
       const backoffMs = Math.min(60_000, Math.max(50, retryDelayMs) * Math.pow(2, nextRetry - 1));
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE bot_jobs
          SET status = 'PENDING',
              retry_count = ?,
@@ -275,25 +324,23 @@ export class BotJobQueueService {
              failure_reason = ?,
              updated_at = ?
          WHERE id = ?`,
-        [nextRetry, nowMs + backoffMs, reason, nowMs, jobId]
+        [nextRetry, nowMs + backoffMs, reason, nowMs, jobId],
+        'worker'
       );
     }
 
-    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId], 'worker');
   }
 
-  /**
-   * Called during graceful SIGTERM/SIGINT shutdown if any claimed jobs remain unfinished
-   * so they return to PENDING immediately rather than waiting for lease expiration.
-   */
-  public releaseWorkerJobs(workerId: string, nowMs: number = Date.now()): number {
-    const held = this.dbMgr.query<{ id: string }>(
+  public async releaseWorkerJobs(workerId: string, nowMs: number = Date.now()): Promise<number> {
+    const held = await this.dbMgr.query<{ id: string }>(
       "SELECT id FROM bot_jobs WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')",
-      [workerId]
+      [workerId],
+      'worker'
     );
     if (held.length === 0) return 0;
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'PENDING',
            worker_id = NULL,
@@ -301,86 +348,104 @@ export class BotJobQueueService {
            next_run_at = ?,
            updated_at = ?
        WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')`,
-      [nowMs, nowMs, workerId]
+      [nowMs, nowMs, workerId],
+      'worker'
     );
     return held.length;
   }
 
-  /**
-   * Reclaims jobs whose holding worker crashed or stalled past `locked_until`.
-   * Re-queues up to `max_retries`, then transitions to `DEAD_LETTER`.
-   */
-  public reclaimStaleJobs(nowMs: number = Date.now()): { requeued: number; deadLettered: number } {
-    return this.dbMgr.runInTransaction(() => {
-      const stale = this.dbMgr.query<BotJobRow>(
-        `SELECT * FROM bot_jobs
-         WHERE status IN ('CLAIMED', 'RUNNING')
-           AND locked_until IS NOT NULL
-           AND locked_until <= ?`,
-        [nowMs]
-      );
+  public async reclaimStaleJobs(
+    nowMs: number = Date.now()
+  ): Promise<{ requeued: number; deadLettered: number }> {
+    return this.dbMgr.runInTransaction(
+      async () => {
+        const stale = await this.dbMgr.query<BotJobRow>(
+          `SELECT * FROM bot_jobs
+           WHERE status IN ('CLAIMED', 'RUNNING')
+             AND locked_until IS NOT NULL
+             AND locked_until <= ?
+           FOR UPDATE SKIP LOCKED`,
+          [nowMs],
+          'worker'
+        );
 
-      let requeued = 0;
-      let deadLettered = 0;
+        let requeued = 0;
+        let deadLettered = 0;
 
-      for (const job of stale) {
-        const nextRetry = job.retry_count + 1;
-        if (nextRetry > job.max_retries) {
-          this.dbMgr.execute(
-            `UPDATE bot_jobs
-             SET status = 'DEAD_LETTER',
-                 retry_count = ?,
-                 worker_id = NULL,
-                 locked_until = NULL,
-                 finished_at = ?,
-                 failure_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-            [nextRetry, nowMs, 'LEASE_EXPIRED_MAX_RETRIES_EXCEEDED', nowMs, job.id]
-          );
-          deadLettered += 1;
-        } else {
-          this.dbMgr.execute(
-            `UPDATE bot_jobs
-             SET status = 'PENDING',
-                 retry_count = ?,
-                 worker_id = NULL,
-                 locked_until = NULL,
-                 next_run_at = ?,
-                 failure_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-            [nextRetry, nowMs, 'LEASE_EXPIRED_STALE_WORKER', nowMs, job.id]
-          );
-          requeued += 1;
+        for (const job of stale) {
+          const nextRetry = Number(job.retry_count) + 1;
+          if (nextRetry > Number(job.max_retries)) {
+            await this.dbMgr.execute(
+              `UPDATE bot_jobs
+               SET status = 'DEAD_LETTER',
+                   retry_count = ?,
+                   worker_id = NULL,
+                   locked_until = NULL,
+                   finished_at = ?,
+                   failure_reason = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              [nextRetry, nowMs, 'LEASE_EXPIRED_MAX_RETRIES_EXCEEDED', nowMs, job.id],
+              'worker'
+            );
+            deadLettered += 1;
+          } else {
+            await this.dbMgr.execute(
+              `UPDATE bot_jobs
+               SET status = 'PENDING',
+                   retry_count = ?,
+                   worker_id = NULL,
+                   locked_until = NULL,
+                   next_run_at = ?,
+                   failure_reason = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              [nextRetry, nowMs, 'LEASE_EXPIRED_STALE_WORKER', nowMs, job.id],
+              'worker'
+            );
+            requeued += 1;
+          }
         }
-      }
 
-      return { requeued, deadLettered };
-    });
-  }
-
-  public getJobById(jobId: string): BotJobRow | null {
-    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
-  }
-
-  public getJobByIdempotencyKey(key: string): BotJobRow | null {
-    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE idempotency_key = ?', [key]);
-  }
-
-  public listDeadLetterJobs(limit: number = 100): BotJobRow[] {
-    return this.dbMgr.query<BotJobRow>(
-      "SELECT * FROM bot_jobs WHERE status = 'DEAD_LETTER' ORDER BY updated_at DESC LIMIT ?",
-      [Math.max(1, Math.min(500, limit))]
+        return { requeued, deadLettered };
+      },
+      { lane: 'worker', maxRetries: 2 }
     );
   }
 
-  public requeueDeadLetterJob(jobId: string, nowMs: number = Date.now()): BotJobRow | null {
-    const existing = this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+  public async getJobById(jobId: string): Promise<BotJobRow | null> {
+    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId], 'worker');
+  }
+
+  public async getJobByIdempotencyKey(key: string): Promise<BotJobRow | null> {
+    return this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE idempotency_key = ?',
+      [key],
+      'worker'
+    );
+  }
+
+  public async listDeadLetterJobs(limit: number = 100): Promise<BotJobRow[]> {
+    return this.dbMgr.query<BotJobRow>(
+      "SELECT * FROM bot_jobs WHERE status = 'DEAD_LETTER' ORDER BY updated_at DESC LIMIT ?",
+      [Math.max(1, Math.min(500, limit))],
+      'worker'
+    );
+  }
+
+  public async requeueDeadLetterJob(
+    jobId: string,
+    nowMs: number = Date.now()
+  ): Promise<BotJobRow | null> {
+    const existing = await this.dbMgr.queryOne<BotJobRow>(
+      'SELECT * FROM bot_jobs WHERE id = ?',
+      [jobId],
+      'worker'
+    );
     if (!existing || existing.status !== 'DEAD_LETTER') {
       return null;
     }
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'PENDING',
            retry_count = 0,
@@ -391,30 +456,38 @@ export class BotJobQueueService {
            failure_reason = NULL,
            updated_at = ?
        WHERE id = ?`,
-      [nowMs, nowMs, jobId]
+      [nowMs, nowMs, jobId],
+      'worker'
     );
-    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId]);
+    return this.dbMgr.queryOne<BotJobRow>('SELECT * FROM bot_jobs WHERE id = ?', [jobId], 'worker');
   }
 
-  public pruneCompletedJobs(olderThanMs: number = 24 * 60 * 60 * 1000, nowMs: number = Date.now()): number {
+  public async pruneCompletedJobs(
+    olderThanMs: number = 24 * 60 * 60 * 1000,
+    nowMs: number = Date.now()
+  ): Promise<number> {
     const cutoff = nowMs - Math.max(60_000, olderThanMs);
-    const toDelete = this.dbMgr.queryOne<{ cnt: number }>(
+    const toDelete = await this.dbMgr.queryOne<{ cnt: number }>(
       "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
-      [cutoff]
+      [cutoff],
+      'worker'
     );
-    const count = toDelete?.cnt || 0;
+    const count = Number(toDelete?.cnt || 0);
     if (count > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "DELETE FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
-        [cutoff]
+        [cutoff],
+        'worker'
       );
     }
     return count;
   }
 
-  public getQueueStats(nowMs: number = Date.now()): QueueStats {
-    const rows = this.dbMgr.query<{ status: BotJobStatus; cnt: number }>(
-      'SELECT status, COUNT(*) as cnt FROM bot_jobs GROUP BY status'
+  public async getQueueStats(nowMs: number = Date.now()): Promise<QueueStats> {
+    const rows = await this.dbMgr.query<{ status: BotJobStatus; cnt: number }>(
+      'SELECT status, COUNT(*) as cnt FROM bot_jobs GROUP BY status',
+      [],
+      'worker'
     );
     const map: Record<string, number> = {};
     for (const r of rows) {
@@ -428,8 +501,10 @@ export class BotJobQueueService {
     const deadLetter = map.DEAD_LETTER || 0;
     const activeDepth = pending + claimed + running;
 
-    const oldest = this.dbMgr.queryOne<{ min_ts: number | null }>(
-      "SELECT MIN(created_at) as min_ts FROM bot_jobs WHERE status = 'PENDING'"
+    const oldest = await this.dbMgr.queryOne<{ min_ts: number | null }>(
+      "SELECT MIN(created_at) as min_ts FROM bot_jobs WHERE status = 'PENDING'",
+      [],
+      'worker'
     );
     const oldestPendingAgeMs = oldest?.min_ts ? Math.max(0, nowMs - Number(oldest.min_ts)) : 0;
 

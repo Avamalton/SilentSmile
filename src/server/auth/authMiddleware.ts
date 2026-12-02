@@ -1,6 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
 import { AuthService, TokenPayload } from './authService';
-import { DatabaseManager } from '../db/database';
 
 declare global {
   namespace Express {
@@ -12,7 +11,7 @@ declare global {
 
 export function createAuthMiddleware(authService: AuthService) {
   return {
-    requireAuth: (req: Request, res: Response, next: NextFunction): void => {
+    requireAuth: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       let token: string | undefined;
 
       const authHeader = req.headers.authorization;
@@ -28,7 +27,7 @@ export function createAuthMiddleware(authService: AuthService) {
       }
 
       try {
-        const payload = authService.verifyAccessToken(token);
+        const payload = await authService.verifyAccessToken(token);
         req.user = payload;
         next();
       } catch (err: any) {

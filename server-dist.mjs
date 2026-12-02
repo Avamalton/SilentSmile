@@ -5,730 +5,1120 @@ import "dotenv/config";
 import "dotenv/config";
 import express from "express";
 import http from "node:http";
-import path2 from "node:path";
-import fs2 from "node:fs";
-import crypto13 from "node:crypto";
+import path4 from "node:path";
+import fs3 from "node:fs";
+import crypto14 from "node:crypto";
 import { fork } from "node:child_process";
 import cookieParser from "cookie-parser";
 import { WebSocketServer, WebSocket as WebSocket3 } from "ws";
 
-// src/server/db/database.ts
-import initSqlJs from "sql.js";
+// src/server/db/pg/pgPoolManager.ts
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
+import path2 from "node:path";
+import { Pool, types as pgTypes } from "pg";
+import { PGlite } from "@electric-sql/pglite";
+
+// src/server/db/pg/envIsolation.ts
 import path from "node:path";
-var DatabaseManager = class _DatabaseManager {
-  constructor(dbFilePath) {
-    this.db = null;
-    this.inTransaction = false;
-    this.dbFilePath = dbFilePath || path.resolve(process.cwd(), "data", "silentsmile.db");
+var ENVIRONMENT_DB_PROFILES = {
+  production: {
+    env: "production",
+    databaseName: "silent_smile_production",
+    appRole: "ss_prod_app",
+    botRole: "ss_prod_bot",
+    migratorRole: "ss_prod_migrator",
+    readonlyRole: "ss_prod_readonly",
+    defaultDataDir: "data/pgdata_production",
+    pgliteDir: path.resolve(process.cwd(), "data", "pgdata_production")
+  },
+  development: {
+    env: "development",
+    databaseName: "silent_smile_development",
+    appRole: "ss_dev_app",
+    botRole: "ss_dev_bot",
+    migratorRole: "ss_dev_migrator",
+    readonlyRole: "ss_dev_readonly",
+    defaultDataDir: "data/pgdata_development",
+    pgliteDir: path.resolve(process.cwd(), "data", "pgdata_development")
+  },
+  testnet: {
+    env: "testnet",
+    databaseName: "silent_smile_testnet",
+    appRole: "ss_testnet_app",
+    botRole: "ss_testnet_bot",
+    migratorRole: "ss_testnet_migrator",
+    readonlyRole: "ss_testnet_readonly",
+    defaultDataDir: "data/pgdata_testnet",
+    pgliteDir: path.resolve(process.cwd(), "data", "pgdata_testnet")
   }
+};
+var EnvironmentIsolationError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "EnvironmentIsolationError";
+    this.code = code;
+  }
+};
+function resolveAppEnvironment(envInput = process.env) {
+  const raw = String(
+    envInput.SILENT_SMILE_ENV || envInput.APP_ENV || (envInput.NODE_ENV === "production" ? "production" : envInput.NODE_ENV === "testnet" ? "testnet" : "development")
+  ).trim().toLowerCase();
+  if (raw === "production" || raw === "prod") return "production";
+  if (raw === "testnet" || raw === "stage" || raw === "staging") return "testnet";
+  return "development";
+}
+function parseValidPgUrl(raw) {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (/^[a-f0-9]{32,128}$/i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+function extractPgMeta(connStr, fallbackDb, fallbackUser) {
+  if (!connStr) {
+    return {
+      dbName: (fallbackDb || "").trim().toLowerCase(),
+      user: (fallbackUser || "").trim().toLowerCase(),
+      host: ""
+    };
+  }
+  try {
+    const u = new URL(connStr);
+    return {
+      dbName: u.pathname.replace(/^\/+/, "").trim().toLowerCase(),
+      user: decodeURIComponent(u.username || "").trim().toLowerCase(),
+      host: u.hostname.trim().toLowerCase()
+    };
+  } catch {
+    return { dbName: "", user: "", host: "" };
+  }
+}
+function isProductionMarker(value) {
+  if (!value) return false;
+  return value === "silent_smile_production" || /(^|[_-])prod(uction)?([_-]|$)/i.test(value) || value.includes("silent_smile_prod");
+}
+function isNonProductionMarker(value) {
+  if (!value) return false;
+  return value === "silent_smile_development" || value === "silent_smile_testnet" || /(^|[_-])(dev|development|testnet|sandbox)([_-]|$)/i.test(value);
+}
+function isPrivilegedRole(role) {
+  if (!role) return false;
+  const r = role.toLowerCase();
+  return r === "postgres" || r === "rdsadmin" || r === "superuser" || r.endsWith("_migrator") || r.endsWith("_admin") || r === "admin";
+}
+function resolveAndValidatePgPlan(options = {}) {
+  const envInput = options.envInput || process.env;
+  const appEnv = resolveAppEnvironment(envInput);
+  const profile = ENVIRONMENT_DB_PROFILES[appEnv];
+  const serviceRole = options.serviceRole || envInput.SERVICE_ROLE || "all";
+  const isExplicitMemory = options.storageOverride === ":memory:";
+  const isCustomDir = Boolean(
+    options.storageOverride && options.storageOverride !== ":memory:" && !options.storageOverride.startsWith("postgres://") && !options.storageOverride.startsWith("postgresql://")
+  );
+  const envSpecificUrlKey = appEnv === "production" ? "DATABASE_URL_PRODUCTION" : appEnv === "testnet" ? "DATABASE_URL_TESTNET" : "DATABASE_URL_DEVELOPMENT";
+  let criticalUrl = parseValidPgUrl(options.storageOverride) || parseValidPgUrl(envInput[envSpecificUrlKey]) || parseValidPgUrl(envInput.DATABASE_URL) || parseValidPgUrl(envInput.POSTGRES_URL);
+  if (!criticalUrl && !isExplicitMemory && !isCustomDir && envInput.PGHOST && !/^[a-f0-9]{32,128}$/i.test(envInput.PGHOST.trim())) {
+    const host = envInput.PGHOST.trim();
+    const port = envInput.PGPORT ? Number(envInput.PGPORT) : 5432;
+    const db = (envInput.PGDATABASE || profile.databaseName).trim();
+    const user = (envInput.PGUSER || profile.appRole).trim();
+    const pass = envInput.PGPASSWORD ? `:${encodeURIComponent(envInput.PGPASSWORD)}` : "";
+    criticalUrl = `postgresql://${encodeURIComponent(user)}${pass}@${host}:${port}/${encodeURIComponent(db)}`;
+  }
+  const workerUrl = parseValidPgUrl(envInput.WORKER_DATABASE_URL) || parseValidPgUrl(envInput[`WORKER_DATABASE_URL_${appEnv.toUpperCase()}`]) || criticalUrl;
+  const migratorUrl = parseValidPgUrl(envInput.MIGRATOR_DATABASE_URL) || parseValidPgUrl(envInput[`MIGRATOR_DATABASE_URL_${appEnv.toUpperCase()}`]) || criticalUrl;
+  const useExternalPg = Boolean(!isExplicitMemory && !isCustomDir && criticalUrl);
+  const allCandidateUrls = [
+    { label: "critical", url: criticalUrl },
+    { label: "worker", url: workerUrl },
+    { label: "migrator", url: migratorUrl }
+  ];
+  const prodUrlIfPresent = parseValidPgUrl(envInput.DATABASE_URL_PRODUCTION);
+  for (const item of allCandidateUrls) {
+    if (!item.url && !envInput.PGDATABASE && !envInput.PGUSER) continue;
+    const meta = extractPgMeta(item.url, envInput.PGDATABASE, envInput.PGUSER);
+    if (appEnv === "development" || appEnv === "testnet") {
+      if (isProductionMarker(meta.dbName) || isProductionMarker(meta.user)) {
+        throw new EnvironmentIsolationError(
+          "CROSS_ENV_PROD_LEAK",
+          `Security violation: ${appEnv} runtime attempted to use production DB/role (${meta.dbName || "unset"} / ${meta.user || "unset"}). Production credentials cannot be used in ${appEnv}.`
+        );
+      }
+      if (prodUrlIfPresent && item.url && item.url === prodUrlIfPresent) {
+        throw new EnvironmentIsolationError(
+          "CROSS_ENV_PROD_URL_REUSE",
+          `Security violation: ${appEnv} connection string matches DATABASE_URL_PRODUCTION.`
+        );
+      }
+    }
+    if (appEnv === "production") {
+      if (isNonProductionMarker(meta.dbName) || isNonProductionMarker(meta.user)) {
+        throw new EnvironmentIsolationError(
+          "CROSS_ENV_NONPROD_IN_PROD",
+          `Configuration violation: production runtime attempted to connect to non-production DB/role (${meta.dbName || "unset"} / ${meta.user || "unset"}).`
+        );
+      }
+    }
+    if (appEnv === "testnet" && (meta.dbName === "silent_smile_development" || meta.user.includes("_dev_"))) {
+      throw new EnvironmentIsolationError(
+        "CROSS_ENV_DEV_IN_TESTNET",
+        `Configuration violation: testnet runtime cannot target development DB/role (${meta.dbName} / ${meta.user}).`
+      );
+    }
+    if (appEnv === "development" && (meta.dbName === "silent_smile_testnet" || meta.user.includes("_testnet_"))) {
+      throw new EnvironmentIsolationError(
+        "CROSS_ENV_TESTNET_IN_DEV",
+        `Configuration violation: development runtime cannot target testnet DB/role (${meta.dbName} / ${meta.user}).`
+      );
+    }
+  }
+  if (useExternalPg && (serviceRole === "bot-worker" || serviceRole === "maintenance-worker")) {
+    const workerMeta = extractPgMeta(workerUrl, envInput.PGDATABASE, envInput.PGUSER);
+    if (isPrivilegedRole(workerMeta.user)) {
+      throw new EnvironmentIsolationError(
+        "PRIVILEGED_BOT_DB_ROLE",
+        `Security violation: ${serviceRole} cannot connect using privileged/migrator DB role "${workerMeta.user}". Provision and assign "${profile.botRole}".`
+      );
+    }
+  }
+  const pgliteStoragePath = isExplicitMemory ? ":memory:" : isCustomDir && options.storageOverride ? options.storageOverride : envInput.PG_DATA_DIR ? path.resolve(envInput.PG_DATA_DIR) : profile.pgliteDir;
+  if (!isExplicitMemory && !isCustomDir) {
+    const normPath = pgliteStoragePath.toLowerCase();
+    if ((appEnv === "development" || appEnv === "testnet") && normPath.includes("pgdata_production")) {
+      throw new EnvironmentIsolationError(
+        "CROSS_ENV_DIR_LEAK",
+        `Security violation: ${appEnv} cannot mount production storage path "${pgliteStoragePath}".`
+      );
+    }
+  }
+  const sslRaw = String(envInput.PG_SSL_MODE || (appEnv === "production" ? "require" : "disable")).toLowerCase();
+  const sslMode = sslRaw === "verify-full" ? "verify-full" : sslRaw === "require" || sslRaw === "true" ? "require" : "disable";
+  return {
+    env: appEnv,
+    profile,
+    driver: useExternalPg ? "pg" : "pglite",
+    serviceRole,
+    criticalConnectionString: criticalUrl,
+    workerConnectionString: workerUrl,
+    migratorConnectionString: migratorUrl,
+    pgliteStoragePath,
+    sslMode,
+    criticalPoolMax: Math.max(2, Number(envInput.PG_CRITICAL_POOL_MAX || 20)),
+    criticalPoolMin: Math.max(1, Number(envInput.PG_CRITICAL_POOL_MIN || 4)),
+    workerPoolMax: Math.max(1, Math.min(10, Number(envInput.PG_WORKER_POOL_MAX || 5))),
+    statementTimeoutMs: Math.max(500, Number(envInput.PG_STATEMENT_TIMEOUT_MS || 8e3)),
+    lockTimeoutMs: Math.max(200, Number(envInput.PG_LOCK_TIMEOUT_MS || 3e3)),
+    slowQueryThresholdMs: Math.max(10, Number(envInput.PG_SLOW_QUERY_MS || 100))
+  };
+}
+
+// src/server/db/pg/pgPoolManager.ts
+function parsePgInt8(val) {
+  const num = Number(val);
+  return Number.isSafeInteger(num) ? num : val;
+}
+function parsePgNumeric(val) {
+  if (/^-?\d+$/.test(val)) {
+    const n = Number(val);
+    return Number.isSafeInteger(n) ? n : val;
+  }
+  const f = Number(val);
+  return Number.isFinite(f) ? f : val;
+}
+pgTypes.setTypeParser(20, parsePgInt8);
+pgTypes.setTypeParser(1700, parsePgNumeric);
+function compilePgPlaceholders(sql) {
+  if (!sql.includes("?")) return sql;
+  let out = "";
+  let paramIdx = 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (inLineComment) {
+      out += ch;
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      out += ch;
+      if (ch === "*" && next === "/") {
+        out += "/";
+        i++;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      out += ch;
+      if (ch === "'" && next === "'") {
+        out += "'";
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"' && next === '"') {
+        out += '"';
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      inLineComment = true;
+      out += "--";
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out += "/*";
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "?") {
+      out += `$${paramIdx++}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+var AsyncLaneGate = class {
+  constructor(maxConcurrent, acquireTimeoutMs = 3e3) {
+    this.maxConcurrent = maxConcurrent;
+    this.acquireTimeoutMs = acquireTimeoutMs;
+    this.activeCount = 0;
+    this.waitQueue = [];
+  }
+  async acquire() {
+    if (this.activeCount < this.maxConcurrent) {
+      this.activeCount += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.release();
+      };
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          this.activeCount += 1;
+          let released = false;
+          resolve(() => {
+            if (released) return;
+            released = true;
+            this.release();
+          });
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      };
+      const timer = setTimeout(() => {
+        const idx = this.waitQueue.indexOf(waiter);
+        if (idx >= 0) this.waitQueue.splice(idx, 1);
+        reject(new Error(`PostgreSQL pool acquire timeout after ${this.acquireTimeoutMs}ms (max=${this.maxConcurrent})`));
+      }, this.acquireTimeoutMs);
+      this.waitQueue.push(waiter);
+    });
+  }
+  release() {
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    const next = this.waitQueue.shift();
+    if (next) {
+      next.resolve();
+    }
+  }
+  getStats() {
+    return {
+      max: this.maxConcurrent,
+      active: this.activeCount,
+      idle: Math.max(0, this.maxConcurrent - this.activeCount),
+      waiting: this.waitQueue.length
+    };
+  }
+};
+var sharedMemoryPglite = null;
+var sharedMemoryPglitePromise = null;
+async function getSharedMemoryPglite() {
+  if (sharedMemoryPglite) return sharedMemoryPglite;
+  if (!sharedMemoryPglitePromise) {
+    sharedMemoryPglitePromise = PGlite.create({
+      parsers: {
+        20: parsePgInt8,
+        1700: parsePgNumeric
+      }
+    }).then((instance) => {
+      sharedMemoryPglite = instance;
+      return instance;
+    });
+  }
+  return sharedMemoryPglitePromise;
+}
+function normalizeErrorCode(err) {
+  return String(err?.code || err?.cause?.code || "");
+}
+function isRetryablePgError(err) {
+  const code = normalizeErrorCode(err);
+  return code === "40P01" || code === "40001";
+}
+var PgPoolManager = class {
+  constructor(options = {}) {
+    this.criticalPool = null;
+    this.workerPool = null;
+    this.pglite = null;
+    this.pgliteOwnerLockPath = null;
+    this.isSharedMemoryInstance = false;
+    this.pgliteTxMutex = Promise.resolve();
+    this.txStorage = new AsyncLocalStorage();
+    this.initialized = false;
+    // Metrics
+    this.criticalQueries = 0;
+    this.workerQueries = 0;
+    this.slowQueries = [];
+    this.slowQueriesCount = 0;
+    this.deadlockRetriesCount = 0;
+    this.serializationRetriesCount = 0;
+    this.txCommittedCount = 0;
+    this.txRolledBackCount = 0;
+    this.errorsCount = 0;
+    this._freshInstance = false;
+    this.plan = resolveAndValidatePgPlan({ storageOverride: options.storageOverride });
+    this.criticalGate = new AsyncLaneGate(this.plan.criticalPoolMax, 4e3);
+    this.workerGate = new AsyncLaneGate(this.plan.workerPoolMax, 1500);
+    this._freshInstance = Boolean(options.freshInstance);
+  }
+  async initialize() {
+    if (this.initialized) return;
+    if (this.plan.driver === "pg") {
+      const sslConfig = this.plan.sslMode === "disable" ? false : { rejectUnauthorized: this.plan.sslMode === "verify-full" };
+      this.criticalPool = new Pool({
+        connectionString: this.plan.criticalConnectionString,
+        max: this.plan.criticalPoolMax,
+        min: Math.min(this.plan.criticalPoolMin, this.plan.criticalPoolMax),
+        idleTimeoutMillis: 3e4,
+        connectionTimeoutMillis: 4e3,
+        statement_timeout: this.plan.statementTimeoutMs,
+        lock_timeout: this.plan.lockTimeoutMs,
+        application_name: `silentsmile_${this.plan.env}_critical`,
+        ssl: sslConfig
+      });
+      this.workerPool = new Pool({
+        connectionString: this.plan.workerConnectionString || this.plan.criticalConnectionString,
+        max: this.plan.workerPoolMax,
+        min: 1,
+        idleTimeoutMillis: 15e3,
+        connectionTimeoutMillis: 2e3,
+        statement_timeout: this.plan.statementTimeoutMs,
+        lock_timeout: this.plan.lockTimeoutMs,
+        application_name: `silentsmile_${this.plan.env}_worker`,
+        ssl: sslConfig
+      });
+      this.criticalPool.on("error", (err) => {
+        this.errorsCount += 1;
+        console.error("[PgPool:critical] Unexpected pool error:", err.message);
+      });
+      this.workerPool.on("error", (err) => {
+        this.errorsCount += 1;
+        console.error("[PgPool:worker] Unexpected pool error:", err.message);
+      });
+      const client = await this.criticalPool.connect();
+      try {
+        await client.query("SELECT 1");
+      } finally {
+        client.release();
+      }
+      this.initialized = true;
+      return;
+    }
+    if (this.plan.pgliteStoragePath === ":memory:") {
+      if (this._freshInstance) {
+        this.pglite = await PGlite.create({
+          parsers: {
+            20: parsePgInt8,
+            1700: parsePgNumeric
+          }
+        });
+        this.isSharedMemoryInstance = false;
+      } else {
+        this.pglite = await getSharedMemoryPglite();
+        this.isSharedMemoryInstance = true;
+        await this.pglite.exec("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
+      }
+    } else {
+      const targetDir = path2.resolve(this.plan.pgliteStoragePath);
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      const ownerLockPath = path2.join(targetDir, ".ss_owner_pid");
+      if (fs.existsSync(ownerLockPath)) {
+        const existingPid = Number(fs.readFileSync(ownerLockPath, "utf8").trim());
+        if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid) {
+          let ownerAlive = false;
+          try {
+            process.kill(existingPid, 0);
+            ownerAlive = true;
+          } catch {
+            ownerAlive = false;
+          }
+          if (ownerAlive) {
+            throw new Error(
+              `PGlite directory ${targetDir} is already locked by running process PID ${existingPid}`
+            );
+          }
+        }
+      }
+      const pgVersionPath = path2.join(targetDir, "PG_VERSION");
+      const pgConfPath = path2.join(targetDir, "postgresql.conf");
+      if (fs.existsSync(pgVersionPath) && !fs.existsSync(pgConfPath)) {
+        if (this.plan.env === "production") {
+          throw new Error(
+            `PostgreSQL embedded directory ${targetDir} is incomplete (missing postgresql.conf). Refusing automatic reset in production; restore from backup.`
+          );
+        }
+        const quarantineDir = `${targetDir}.incomplete.${Date.now()}`;
+        console.warn(
+          `[PgPoolManager] Detected incomplete ${this.plan.env} PGlite directory (missing postgresql.conf). Moving to ${quarantineDir} and re-initializing cleanly.`
+        );
+        fs.renameSync(targetDir, quarantineDir);
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      const stalePidFile = path2.join(targetDir, "postmaster.pid");
+      if (fs.existsSync(stalePidFile)) {
+        fs.rmSync(stalePidFile, { force: true });
+      }
+      fs.writeFileSync(ownerLockPath, String(process.pid), "utf8");
+      this.pgliteOwnerLockPath = ownerLockPath;
+      this.pglite = await PGlite.create({
+        dataDir: targetDir,
+        parsers: {
+          20: parsePgInt8,
+          1700: parsePgNumeric
+        }
+      });
+      this.isSharedMemoryInstance = false;
+    }
+    this.initialized = true;
+  }
+  isInitialized() {
+    return this.initialized;
+  }
+  recordTiming(sql, durationMs, lane) {
+    if (lane === "critical") this.criticalQueries += 1;
+    else this.workerQueries += 1;
+    if (durationMs >= this.plan.slowQueryThresholdMs) {
+      this.slowQueriesCount += 1;
+      const condensed = sql.replace(/\s+/g, " ").trim().slice(0, 220);
+      this.slowQueries.push({ sql: condensed, durationMs, lane, timestamp: Date.now() });
+      if (this.slowQueries.length > 100) this.slowQueries.shift();
+      console.warn(`[PgSlowQuery:${lane}] ${durationMs.toFixed(1)}ms | ${condensed}`);
+    }
+  }
+  async runPgliteSerialized(fn) {
+    if (!this.pglite) throw new Error("PostgreSQL database not initialized");
+    const pg = this.pglite;
+    const prev = this.pgliteTxMutex;
+    let releaseMutex;
+    this.pgliteTxMutex = new Promise((res) => {
+      releaseMutex = res;
+    });
+    await prev;
+    try {
+      return await fn(pg);
+    } finally {
+      releaseMutex();
+    }
+  }
+  async query(sql, params = [], lane = "critical") {
+    const res = await this.rawQuery(sql, params, lane);
+    return res.rows;
+  }
+  async queryOne(sql, params = [], lane = "critical") {
+    const rows = await this.query(sql, params, lane);
+    return rows.length > 0 ? rows[0] : null;
+  }
+  async execute(sql, params = [], lane = "critical") {
+    return this.rawQuery(sql, params, lane);
+  }
+  async execScript(sql) {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      await activeTx.execRaw(sql);
+      return;
+    }
+    if (this.plan.driver === "pg") {
+      const client = await this.criticalPool.connect();
+      try {
+        await client.query(sql);
+      } finally {
+        client.release();
+      }
+      return;
+    }
+    await this.runPgliteSerialized(async (pg) => {
+      await pg.exec(sql);
+    });
+  }
+  async rawQuery(sql, params = [], lane = "critical") {
+    const compiled = compilePgPlaceholders(sql);
+    const activeTx = this.txStorage.getStore();
+    const start = performance.now();
+    if (activeTx) {
+      try {
+        const res = await activeTx.queryRaw(compiled, params);
+        this.recordTiming(compiled, performance.now() - start, activeTx.lane);
+        return res;
+      } catch (err) {
+        this.errorsCount += 1;
+        throw err;
+      }
+    }
+    if (this.plan.driver === "pg") {
+      const pool = lane === "worker" ? this.workerPool : this.criticalPool;
+      const gate2 = lane === "worker" ? this.workerGate : this.criticalGate;
+      const releaseGate2 = await gate2.acquire();
+      let client = null;
+      try {
+        client = await pool.connect();
+        const res = await client.query(compiled, params);
+        this.recordTiming(compiled, performance.now() - start, lane);
+        return { rows: res.rows || [], rowCount: res.rowCount ?? 0 };
+      } catch (err) {
+        this.errorsCount += 1;
+        throw err;
+      } finally {
+        if (client) client.release();
+        releaseGate2();
+      }
+    }
+    const gate = lane === "worker" ? this.workerGate : this.criticalGate;
+    const releaseGate = await gate.acquire();
+    try {
+      const res = await this.runPgliteSerialized(async (pg) => {
+        const qRes = await pg.query(compiled, params);
+        return { rows: qRes.rows || [], rowCount: qRes.affectedRows ?? (qRes.rows?.length || 0) };
+      });
+      this.recordTiming(compiled, performance.now() - start, lane);
+      return res;
+    } catch (err) {
+      this.errorsCount += 1;
+      throw err;
+    } finally {
+      releaseGate();
+    }
+  }
+  /**
+   * Executes work inside a genuine PostgreSQL transaction (BEGIN / COMMIT / ROLLBACK)
+   * with AsyncLocalStorage connection binding, configurable isolation levels,
+   * SAVEPOINT nesting, statement/lock timeouts, and 40P01/40001 retries.
+   */
+  async runInTransaction(action, options = {}) {
+    const existing = this.txStorage.getStore();
+    if (existing) {
+      const nextDepth = existing.depth + 1;
+      const spName = `sp_${nextDepth}`;
+      await existing.execRaw(`SAVEPOINT ${spName}`);
+      try {
+        const result = await this.txStorage.run(
+          { ...existing, depth: nextDepth },
+          async () => await action()
+        );
+        await existing.execRaw(`RELEASE SAVEPOINT ${spName}`);
+        return result;
+      } catch (err) {
+        try {
+          await existing.execRaw(`ROLLBACK TO SAVEPOINT ${spName}`);
+        } catch {
+        }
+        throw err;
+      }
+    }
+    const lane = options.lane || "critical";
+    const maxRetries = options.maxRetries ?? 3;
+    const isolation = options.isolationLevel || "READ COMMITTED";
+    const stmtTimeout = options.statementTimeoutMs ?? this.plan.statementTimeoutMs;
+    const lockTimeout = options.lockTimeoutMs ?? this.plan.lockTimeoutMs;
+    let attempt = 0;
+    while (true) {
+      attempt += 1;
+      try {
+        return await this.executeTopLevelTransaction(
+          action,
+          lane,
+          isolation,
+          stmtTimeout,
+          lockTimeout
+        );
+      } catch (err) {
+        if (isRetryablePgError(err) && attempt <= maxRetries) {
+          const code = normalizeErrorCode(err);
+          if (code === "40P01") this.deadlockRetriesCount += 1;
+          else this.serializationRetriesCount += 1;
+          const backoffMs = Math.min(200, 15 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 15);
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+  async executeTopLevelTransaction(action, lane, isolation, stmtTimeoutMs, lockTimeoutMs) {
+    const gate = lane === "worker" ? this.workerGate : this.criticalGate;
+    const releaseGate = await gate.acquire();
+    if (this.plan.driver === "pg") {
+      const pool = lane === "worker" ? this.workerPool : this.criticalPool;
+      let client = null;
+      try {
+        client = await pool.connect();
+        await client.query(`BEGIN ISOLATION LEVEL ${isolation}`);
+        await client.query(`SET LOCAL statement_timeout = '${Math.trunc(stmtTimeoutMs)}ms'`);
+        await client.query(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+        const txCtx = {
+          lane,
+          depth: 0,
+          queryRaw: async (sql, params) => {
+            const r = await client.query(sql, params);
+            return { rows: r.rows || [], rowCount: r.rowCount ?? 0 };
+          },
+          execRaw: async (sql) => {
+            await client.query(sql);
+          }
+        };
+        const result = await this.txStorage.run(txCtx, async () => await action());
+        await client.query("COMMIT");
+        this.txCommittedCount += 1;
+        return result;
+      } catch (err) {
+        if (client) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+          }
+        }
+        this.txRolledBackCount += 1;
+        throw err;
+      } finally {
+        if (client) client.release();
+        releaseGate();
+      }
+    }
+    try {
+      return await this.runPgliteSerialized(async (pg) => {
+        await pg.exec(`BEGIN ISOLATION LEVEL ${isolation}`);
+        await pg.exec(`SET LOCAL statement_timeout = '${Math.trunc(stmtTimeoutMs)}ms'`);
+        await pg.exec(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+        const txCtx = {
+          lane,
+          depth: 0,
+          queryRaw: async (sql, params) => {
+            const qRes = await pg.query(sql, params);
+            return { rows: qRes.rows || [], rowCount: qRes.affectedRows ?? (qRes.rows?.length || 0) };
+          },
+          execRaw: async (sql) => {
+            await pg.exec(sql);
+          }
+        };
+        try {
+          const result = await this.txStorage.run(txCtx, async () => await action());
+          await pg.exec("COMMIT");
+          this.txCommittedCount += 1;
+          return result;
+        } catch (err) {
+          try {
+            await pg.exec("ROLLBACK");
+          } catch {
+          }
+          this.txRolledBackCount += 1;
+          throw err;
+        }
+      });
+    } finally {
+      releaseGate();
+    }
+  }
+  getPoolStats() {
+    const critStats = this.criticalGate.getStats();
+    const workStats = this.workerGate.getStats();
+    if (this.plan.driver === "pg" && this.criticalPool && this.workerPool) {
+      return {
+        driver: "pg",
+        environment: this.plan.env,
+        databaseName: this.plan.profile.databaseName,
+        criticalPool: {
+          max: this.plan.criticalPoolMax,
+          active: Math.max(critStats.active, this.criticalPool.totalCount - this.criticalPool.idleCount),
+          idle: this.criticalPool.idleCount,
+          waiting: Math.max(critStats.waiting, this.criticalPool.waitingCount),
+          totalQueries: this.criticalQueries
+        },
+        workerPool: {
+          max: this.plan.workerPoolMax,
+          active: Math.max(workStats.active, this.workerPool.totalCount - this.workerPool.idleCount),
+          idle: this.workerPool.idleCount,
+          waiting: Math.max(workStats.waiting, this.workerPool.waitingCount),
+          totalQueries: this.workerQueries
+        },
+        metrics: {
+          slowQueriesCount: this.slowQueriesCount,
+          deadlockRetriesCount: this.deadlockRetriesCount,
+          serializationRetriesCount: this.serializationRetriesCount,
+          txCommittedCount: this.txCommittedCount,
+          txRolledBackCount: this.txRolledBackCount,
+          errorsCount: this.errorsCount
+        }
+      };
+    }
+    return {
+      driver: "pglite",
+      environment: this.plan.env,
+      databaseName: this.plan.profile.databaseName,
+      criticalPool: {
+        ...critStats,
+        totalQueries: this.criticalQueries
+      },
+      workerPool: {
+        ...workStats,
+        totalQueries: this.workerQueries
+      },
+      metrics: {
+        slowQueriesCount: this.slowQueriesCount,
+        deadlockRetriesCount: this.deadlockRetriesCount,
+        serializationRetriesCount: this.serializationRetriesCount,
+        txCommittedCount: this.txCommittedCount,
+        txRolledBackCount: this.txRolledBackCount,
+        errorsCount: this.errorsCount
+      }
+    };
+  }
+  getRecentSlowQueries() {
+    return [...this.slowQueries];
+  }
+  async getPgMonitoringSnapshot() {
+    const versionRow = await this.queryOne("SELECT version() as version");
+    let activeConnections = 1;
+    let waitingLocks = 0;
+    let tableHealth = [];
+    try {
+      const activity = await this.queryOne(
+        `SELECT
+           COUNT(*) FILTER (WHERE state = 'active') as active_cnt,
+           COUNT(*) FILTER (WHERE wait_event_type = 'Lock') as waiting_cnt
+         FROM pg_stat_activity
+         WHERE datname = current_database()`
+      );
+      if (activity) {
+        activeConnections = Number(activity.active_cnt || 0);
+        waitingLocks = Number(activity.waiting_cnt || 0);
+      }
+      const statRows = await this.query(
+        `SELECT
+           relname as table_name,
+           n_live_tup as live_tuples,
+           n_dead_tup as dead_tuples,
+           last_autovacuum,
+           seq_scan,
+           idx_scan
+         FROM pg_stat_user_tables
+         ORDER BY n_live_tup DESC
+         LIMIT 25`
+      );
+      tableHealth = statRows.map((r) => ({
+        tableName: r.table_name,
+        liveTuples: Number(r.live_tuples || 0),
+        deadTuples: Number(r.dead_tuples || 0),
+        lastAutovacuum: r.last_autovacuum ? String(r.last_autovacuum) : null,
+        seqScan: Number(r.seq_scan || 0),
+        idxScan: Number(r.idx_scan || 0)
+      }));
+    } catch {
+    }
+    return {
+      poolStats: this.getPoolStats(),
+      slowQueries: this.getRecentSlowQueries(),
+      pgVersion: versionRow?.version || "PostgreSQL 16",
+      activeConnections,
+      waitingLocks,
+      tableHealth
+    };
+  }
+  async close() {
+    if (this.criticalPool) {
+      await this.criticalPool.end().catch(() => {
+      });
+      this.criticalPool = null;
+    }
+    if (this.workerPool && this.workerPool !== this.criticalPool) {
+      await this.workerPool.end().catch(() => {
+      });
+      this.workerPool = null;
+    }
+    if (this.pglite && !this.isSharedMemoryInstance) {
+      await this.pglite.close().catch(() => {
+      });
+    }
+    if (this.pgliteOwnerLockPath && fs.existsSync(this.pgliteOwnerLockPath)) {
+      fs.rmSync(this.pgliteOwnerLockPath, { force: true });
+    }
+    this.pgliteOwnerLockPath = null;
+    this.pglite = null;
+    this.initialized = false;
+  }
+};
+
+// src/server/db/database.ts
+var DatabaseManager = class _DatabaseManager {
   static {
     this.instance = null;
   }
-  static getInstance(dbFilePath) {
+  constructor(storageOverride, options) {
+    this.poolMgr = new PgPoolManager({
+      storageOverride,
+      freshInstance: options?.freshInstance
+    });
+  }
+  static getInstance(storageOverride) {
     if (!_DatabaseManager.instance) {
-      _DatabaseManager.instance = new _DatabaseManager(dbFilePath);
+      _DatabaseManager.instance = new _DatabaseManager(storageOverride);
     }
     return _DatabaseManager.instance;
   }
-  static createIsolated(dbFilePath) {
-    return new _DatabaseManager(dbFilePath || ":memory:");
+  static createIsolated(storageOverride, options) {
+    return new _DatabaseManager(storageOverride || ":memory:", options);
   }
-  static resetInstance() {
+  static async resetInstance() {
     if (_DatabaseManager.instance) {
-      _DatabaseManager.instance.close();
+      await _DatabaseManager.instance.close();
       _DatabaseManager.instance = null;
     }
   }
   async initialize() {
-    if (this.db) {
-      return this.db;
-    }
-    const SQL = await initSqlJs();
-    const dataDir = path.dirname(this.dbFilePath);
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-    if (this.dbFilePath !== ":memory:" && fs.existsSync(this.dbFilePath)) {
-      const fileBuffer = fs.readFileSync(this.dbFilePath);
-      this.db = new SQL.Database(fileBuffer);
-    } else {
-      this.db = new SQL.Database();
-      if (this.dbFilePath !== ":memory:") {
-        this.saveToFile();
-      }
-    }
-    return this.db;
+    await this.poolMgr.initialize();
   }
-  getDb() {
-    if (!this.db) {
-      throw new Error("Database not initialized. Call initialize() first.");
-    }
-    return this.db;
+  isInitialized() {
+    return this.poolMgr.isInitialized();
   }
-  saveToFile() {
-    if (!this.db || this.dbFilePath === ":memory:") return;
-    try {
-      const data = this.db.export();
-      const buffer = Buffer.from(data);
-      const tempPath = `${this.dbFilePath}.tmp`;
-      fs.writeFileSync(tempPath, buffer);
-      fs.renameSync(tempPath, this.dbFilePath);
-    } catch (err) {
-      console.error("Failed to persist database to file:", err);
-    }
+  getConnectionPlan() {
+    return this.poolMgr.plan;
   }
   /**
-   * Executes parameterized SELECT query and returns array of objects
+   * Compatibility no-op: PostgreSQL commits changes durably inside queries/transactions.
    */
-  query(sql, params = []) {
-    const db = this.getDb();
-    const stmt = db.prepare(sql);
-    try {
-      stmt.bind(params);
-      const results = [];
-      while (stmt.step()) {
-        results.push(stmt.getAsObject());
-      }
-      return results;
-    } finally {
-      stmt.free();
-    }
+  saveToFile() {
+  }
+  /**
+   * Executes parameterized SELECT query and returns array of rows
+   */
+  async query(sql, params = [], lane = "critical") {
+    return this.poolMgr.query(sql, params, lane);
   }
   /**
    * Executes parameterized SELECT returning a single row or null
    */
-  queryOne(sql, params = []) {
-    const rows = this.query(sql, params);
-    return rows.length > 0 ? rows[0] : null;
+  async queryOne(sql, params = [], lane = "critical") {
+    return this.poolMgr.queryOne(sql, params, lane);
   }
   /**
    * Executes parameterized INSERT/UPDATE/DELETE statement
    */
-  execute(sql, params = []) {
-    const db = this.getDb();
-    db.run(sql, params);
-    if (!this.inTransaction) {
-      this.saveToFile();
-    }
+  async execute(sql, params = [], lane = "critical") {
+    return this.poolMgr.execute(sql, params, lane);
   }
   /**
-   * Executes multiple statements in a single atomic transaction.
-   * Automatically rolls back on exception.
+   * Executes raw SQL DDL/migration scripts (used strictly by versioned migrations/restore)
    */
-  runInTransaction(action) {
-    const db = this.getDb();
-    if (this.inTransaction) {
-      return action();
-    }
-    this.inTransaction = true;
-    db.run("BEGIN TRANSACTION");
-    try {
-      const result = action();
-      db.run("COMMIT");
-      this.saveToFile();
-      return result;
-    } catch (err) {
-      try {
-        db.run("ROLLBACK");
-      } catch (rollbackErr) {
-        console.error("Failed to rollback transaction:", rollbackErr);
-      }
-      throw err;
-    } finally {
-      this.inTransaction = false;
-    }
+  async execScript(sql) {
+    await this.poolMgr.execScript(sql);
   }
-  transaction(action) {
-    return this.runInTransaction(action);
+  /**
+   * Executes multiple statements inside an atomic PostgreSQL transaction
+   * with dedicated pooled client checkout, isolation level, timeouts, and deadlock retry.
+   */
+  async runInTransaction(action, options) {
+    return this.poolMgr.runInTransaction(action, options);
   }
-  close() {
-    if (this.db) {
-      this.saveToFile();
-      this.db.close();
-      this.db = null;
+  async transaction(action, options) {
+    return this.runInTransaction(action, options);
+  }
+  getPoolStats() {
+    return this.poolMgr.getPoolStats();
+  }
+  getRecentSlowQueries() {
+    return this.poolMgr.getRecentSlowQueries();
+  }
+  async getPgMonitoringSnapshot() {
+    return this.poolMgr.getPgMonitoringSnapshot();
+  }
+  async close() {
+    await this.poolMgr.close();
+    if (_DatabaseManager.instance === this) {
+      _DatabaseManager.instance = null;
     }
-    _DatabaseManager.instance = null;
   }
 };
 var dbManager = DatabaseManager.getInstance();
 
-// src/server/db/migrations.ts
-var SCHEMA_SQL = `
--- 1. USERS & AUTHENTICATION
-CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'trader',
-    status TEXT NOT NULL DEFAULT 'active',
-    kyc_level INTEGER NOT NULL DEFAULT 0,
-    totp_secret TEXT,
-    totp_enabled INTEGER NOT NULL DEFAULT 0,
-    daily_withdraw_limit_idr INTEGER NOT NULL DEFAULT 10000000,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS user_sessions (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    refresh_token_hash TEXT NOT NULL,
-    ip_address TEXT NOT NULL,
-    user_agent TEXT NOT NULL,
-    device_name TEXT,
-    is_revoked INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
--- 2. KYC SUBMISSIONS & REVIEWS
-CREATE TABLE IF NOT EXISTS kyc_applications (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    full_name TEXT NOT NULL,
-    id_number TEXT NOT NULL,
-    id_card_url TEXT NOT NULL,
-    selfie_url TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    reject_reason TEXT,
-    reviewer_id TEXT REFERENCES users(id),
-    reviewed_at INTEGER,
-    vendor_reference TEXT,
-    created_at INTEGER NOT NULL
-);
-
--- 3. FINANCIAL LEDGER (DOUBLE-ENTRY)
-CREATE TABLE IF NOT EXISTS ledger_accounts (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    asset TEXT NOT NULL,
-    account_type TEXT NOT NULL,
-    balance INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    UNIQUE(user_id, asset, account_type)
-);
-
-CREATE TABLE IF NOT EXISTS ledger_transactions (
-    id TEXT PRIMARY KEY,
-    idempotency_key TEXT UNIQUE NOT NULL,
-    category TEXT NOT NULL,
-    description TEXT NOT NULL,
-    actor_id TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ledger_entries (
-    id TEXT PRIMARY KEY,
-    transaction_id TEXT NOT NULL REFERENCES ledger_transactions(id),
-    account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
-    asset TEXT NOT NULL,
-    entry_type TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    balance_before INTEGER NOT NULL,
-    balance_after INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
--- 4. ORDER ENGINE & EVENT SOURCING
-CREATE TABLE IF NOT EXISTS market_pairs (
-    id TEXT PRIMARY KEY,
-    base_asset TEXT NOT NULL,
-    quote_asset TEXT NOT NULL,
-    base_precision INTEGER NOT NULL DEFAULT 8,
-    quote_precision INTEGER NOT NULL DEFAULT 0,
-    min_order_size INTEGER NOT NULL,
-    maker_fee_bps INTEGER NOT NULL DEFAULT 10,
-    taker_fee_bps INTEGER NOT NULL DEFAULT 15,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    trading_status TEXT NOT NULL DEFAULT 'OPEN'
-);
-
-CREATE TABLE IF NOT EXISTS orders (
-    id TEXT PRIMARY KEY,
-    client_order_id TEXT,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    pair_id TEXT NOT NULL REFERENCES market_pairs(id),
-    side TEXT NOT NULL,
-    order_type TEXT NOT NULL,
-    price INTEGER NOT NULL,
-    amount INTEGER NOT NULL,
-    filled_amount INTEGER NOT NULL DEFAULT 0,
-    remaining_amount INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS trades (
-    id TEXT PRIMARY KEY,
-    pair_id TEXT NOT NULL REFERENCES market_pairs(id),
-    price INTEGER NOT NULL,
-    amount INTEGER NOT NULL,
-    total INTEGER NOT NULL,
-    side TEXT NOT NULL,
-    maker_order_id TEXT NOT NULL REFERENCES orders(id),
-    taker_order_id TEXT NOT NULL REFERENCES orders(id),
-    maker_user_id TEXT NOT NULL REFERENCES users(id),
-    taker_user_id TEXT NOT NULL REFERENCES users(id),
-    maker_fee INTEGER NOT NULL,
-    taker_fee INTEGER NOT NULL,
-    timestamp INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS engine_events (
-    seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    pair_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    timestamp INTEGER NOT NULL
-);
-
--- 5. WALLET & PAYMENTS
-CREATE TABLE IF NOT EXISTS crypto_addresses (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    asset TEXT NOT NULL,
-    chain TEXT NOT NULL,
-    address TEXT UNIQUE NOT NULL,
-    memo_tag TEXT,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS withdrawals (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    asset TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    fee INTEGER NOT NULL,
-    destination_address TEXT NOT NULL,
-    destination_bank_name TEXT,
-    destination_account_name TEXT,
-    status TEXT NOT NULL DEFAULT 'pending_approval',
-    approved_by TEXT REFERENCES users(id),
-    tx_hash TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
--- 6. PUBLIC API KEYS (HMAC)
-CREATE TABLE IF NOT EXISTS api_keys (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    key_id TEXT UNIQUE NOT NULL,
-    secret_hash TEXT NOT NULL,
-    permissions TEXT NOT NULL,
-    ip_whitelist TEXT,
-    rate_limit_rpm INTEGER NOT NULL DEFAULT 120,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL
-);
-
--- 7. AUDIT LOG & COMPLIANCE
-CREATE TABLE IF NOT EXISTS audit_logs (
-    id TEXT PRIMARY KEY,
-    actor_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    resource TEXT NOT NULL,
-    ip_address TEXT,
-    payload_json TEXT,
-    timestamp INTEGER NOT NULL
-);
-
--- 8. INITIAL LISTING LIFECYCLE & SCHEDULER
-CREATE TABLE IF NOT EXISTS listings (
-    id TEXT PRIMARY KEY,
-    market_id TEXT NOT NULL REFERENCES market_pairs(id),
-    status TEXT NOT NULL DEFAULT 'DRAFT',
-    mm_phase TEXT NOT NULL DEFAULT 'NOT_STARTED',
-    trading_status TEXT NOT NULL DEFAULT 'CLOSED',
-    deposit_status TEXT NOT NULL DEFAULT 'CLOSED',
-    withdrawal_status TEXT NOT NULL DEFAULT 'CLOSED',
-    public_visibility TEXT NOT NULL DEFAULT 'HIDDEN',
-    assigned_mm_account TEXT NOT NULL DEFAULT 'usr_mm_01',
-    initial_price INTEGER NOT NULL DEFAULT 10000,
-    price_precision INTEGER NOT NULL DEFAULT 0,
-    amount_precision INTEGER NOT NULL DEFAULT 2,
-    min_order_amount INTEGER NOT NULL DEFAULT 1,
-    maker_fee_bps INTEGER NOT NULL DEFAULT 10,
-    taker_fee_bps INTEGER NOT NULL DEFAULT 15,
-    approved_by TEXT REFERENCES users(id),
-    approved_at INTEGER,
-    scheduled_at INTEGER,
-    actual_launch_at INTEGER,
-    new_badge_expires_at INTEGER,
-    review_notes TEXT,
-    version INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS listing_schedules (
-    id TEXT PRIMARY KEY,
-    listing_id TEXT NOT NULL REFERENCES listings(id),
-    market_id TEXT NOT NULL REFERENCES market_pairs(id),
-    timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
-    scheduled_listing_at INTEGER NOT NULL,
-    mm_funding_opens_at INTEGER NOT NULL,
-    mm_setup_opens_at INTEGER NOT NULL,
-    trading_opens_at INTEGER NOT NULL,
-    new_badge_expires_at INTEGER NOT NULL,
-    deposit_opens_at INTEGER NOT NULL,
-    withdrawal_opens_at INTEGER NOT NULL,
-    minimum_mm_base_inventory INTEGER NOT NULL,
-    minimum_mm_quote_inventory INTEGER NOT NULL,
-    minimum_bid_depth INTEGER NOT NULL,
-    minimum_ask_depth INTEGER NOT NULL,
-    maximum_initial_spread_pct REAL NOT NULL,
-    schedule_version INTEGER NOT NULL DEFAULT 1,
-    created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    reschedule_reason TEXT
-);
-
-CREATE TABLE IF NOT EXISTS market_access (
-    market_id TEXT PRIMARY KEY REFERENCES market_pairs(id),
-    trading_status TEXT NOT NULL DEFAULT 'CLOSED',
-    deposit_status TEXT NOT NULL DEFAULT 'CLOSED',
-    withdrawal_status TEXT NOT NULL DEFAULT 'CLOSED',
-    public_visibility TEXT NOT NULL DEFAULT 'HIDDEN',
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS listing_events (
-    id TEXT PRIMARY KEY,
-    listing_id TEXT NOT NULL REFERENCES listings(id),
-    event_type TEXT NOT NULL,
-    previous_state TEXT NOT NULL,
-    new_state TEXT NOT NULL,
-    actor_id TEXT NOT NULL,
-    timestamp INTEGER NOT NULL,
-    schedule_version INTEGER NOT NULL,
-    metadata_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS inventory_allocations (
-    id TEXT PRIMARY KEY,
-    listing_id TEXT NOT NULL REFERENCES listings(id),
-    source_account TEXT NOT NULL,
-    target_account TEXT NOT NULL,
-    asset TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    actor_id TEXT NOT NULL,
-    idempotency_key TEXT UNIQUE NOT NULL,
-    tx_id TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
--- 9. ASSET & NETWORK MANAGEMENT
-CREATE TABLE IF NOT EXISTS assets (
-    id TEXT PRIMARY KEY,
-    symbol TEXT UNIQUE NOT NULL,
+// src/server/db/pg/pgMigrations.ts
+import fs2 from "node:fs";
+import path3 from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+var MigrationChecksumMismatchError = class extends Error {
+  constructor(version, name, expected, actual) {
+    super(
+      `Migration checksum mismatch for v${version} (${name}): expected ${expected}, found ${actual}. Refusing to boot against modified schema history.`
+    );
+    this.name = "MigrationChecksumMismatchError";
+  }
+};
+var PendingProductionMigrationError = class extends Error {
+  constructor(pendingVersions) {
+    super(
+      `Production safety guard: pending migrations [${pendingVersions.join(", ")}] detected while SKIP_AUTO_MIGRATE=true. Run explicit deployment migration step (npm run db:migrate) first.`
+    );
+    this.name = "PendingProductionMigrationError";
+  }
+};
+var cachedMigrations = null;
+function resolveSqlDir() {
+  const candidates = [
+    path3.resolve(process.cwd(), "src", "server", "db", "pg", "sql")
+  ];
+  try {
+    const currentFile = fileURLToPath(import.meta.url);
+    candidates.push(path3.resolve(path3.dirname(currentFile), "sql"));
+  } catch {
+  }
+  for (const dir of candidates) {
+    if (fs2.existsSync(dir)) return dir;
+  }
+  throw new Error(`PostgreSQL SQL migrations directory not found. Checked: ${candidates.join(", ")}`);
+}
+function loadMigrationDefinitions(forceReload = false) {
+  if (cachedMigrations && !forceReload) return cachedMigrations;
+  const sqlDir = resolveSqlDir();
+  const files = fs2.readdirSync(sqlDir).filter((f) => f.endsWith(".up.sql")).sort();
+  const defs = [];
+  for (const file of files) {
+    const match = file.match(/^(\d+)_([a-zA-Z0-9_]+)\.up\.sql$/);
+    if (!match) continue;
+    const version = Number(match[1]);
+    const name = match[2];
+    const upSql = fs2.readFileSync(path3.join(sqlDir, file), "utf8");
+    const downFile = `${match[1]}_${name}.down.sql`;
+    const downPath = path3.join(sqlDir, downFile);
+    const downSql = fs2.existsSync(downPath) ? fs2.readFileSync(downPath, "utf8") : "";
+    const checksum = crypto.createHash("sha256").update(upSql).digest("hex");
+    defs.push({ version, name, upSql, downSql, checksum });
+  }
+  defs.sort((a, b) => a.version - b.version);
+  cachedMigrations = defs;
+  return defs;
+}
+var SCHEMA_MIGRATIONS_DDL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version BIGINT PRIMARY KEY,
     name TEXT NOT NULL,
-    decimals INTEGER NOT NULL,
-    category TEXT NOT NULL,
-    color TEXT NOT NULL,
-    deposit_enabled INTEGER NOT NULL DEFAULT 1,
-    withdrawal_enabled INTEGER NOT NULL DEFAULT 1,
-    listing_id TEXT REFERENCES listings(id),
-    primary_chain TEXT,
-    token_standard TEXT,
-    contract_address TEXT,
-    total_supply REAL,
-    max_supply REAL,
-    circulating_supply REAL,
-    description TEXT,
-    website_url TEXT,
-    whitepaper_url TEXT,
-    explorer_url TEXT,
-    genesis_date TEXT,
-    initial_price REAL,
-    status TEXT NOT NULL DEFAULT 'ACTIVE',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    checksum TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    applied_at_ms BIGINT NOT NULL,
+    execution_ms INTEGER NOT NULL DEFAULT 0
 );
-
-CREATE TABLE IF NOT EXISTS asset_networks (
-    id TEXT PRIMARY KEY,
-    asset_id TEXT NOT NULL,
-    network_id TEXT NOT NULL,
-    network_name TEXT NOT NULL,
-    chain_type TEXT NOT NULL,
-    native_currency TEXT NOT NULL,
-    contract_address TEXT,
-    decimals INTEGER NOT NULL,
-    min_deposit REAL NOT NULL DEFAULT 0,
-    deposit_confirmations INTEGER NOT NULL DEFAULT 12,
-    deposit_status TEXT NOT NULL DEFAULT 'OPEN',
-    withdrawal_status TEXT NOT NULL DEFAULT 'OPEN',
-    withdrawal_fee REAL NOT NULL DEFAULT 0,
-    min_withdrawal REAL NOT NULL DEFAULT 0,
-    max_daily_withdrawal REAL,
-    is_memo_required INTEGER NOT NULL DEFAULT 0,
-    explorer_tx_url TEXT,
-    explorer_address_url TEXT,
-    rpc_endpoint TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    UNIQUE(asset_id, network_id)
-);
-
--- 10. MARKET MAKER CONSOLE & RISK ENGINE
-CREATE TABLE IF NOT EXISTS mm_bots (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    strategy TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    api_key_id TEXT,
-    target_market_symbol TEXT NOT NULL,
-    mapping_config_json TEXT NOT NULL,
-    depth_config_json TEXT,
-    risk_profile_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'STOPPED',
-    dry_run INTEGER NOT NULL DEFAULT 0,
-    min_reprice_interval_ms INTEGER NOT NULL DEFAULT 2500,
-    min_price_change_bps INTEGER NOT NULL DEFAULT 15,
-    target_spread_bps INTEGER NOT NULL DEFAULT 25,
-    active_open_orders_count INTEGER NOT NULL DEFAULT 0,
-    total_bid_exposure REAL NOT NULL DEFAULT 0,
-    total_ask_exposure REAL NOT NULL DEFAULT 0,
-    current_base_inventory REAL NOT NULL DEFAULT 0,
-    current_quote_inventory REAL NOT NULL DEFAULT 0,
-    realized_pnl REAL NOT NULL DEFAULT 0,
-    unrealized_pnl REAL NOT NULL DEFAULT 0,
-    daily_turnover REAL NOT NULL DEFAULT 0,
-    last_repriced_at INTEGER,
-    error_message TEXT,
-    version INTEGER NOT NULL DEFAULT 1,
-    created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS fx_rates (
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    pair TEXT NOT NULL,
-    rate REAL NOT NULL,
-    expires_at INTEGER NOT NULL,
-    updated_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS cryptographic_audit_logs (
-    id TEXT PRIMARY KEY,
-    log_index INTEGER NOT NULL,
-    actor_id TEXT NOT NULL,
-    actor_role TEXT NOT NULL,
-    bot_id TEXT,
-    event_type TEXT NOT NULL,
-    previous_hash TEXT NOT NULL,
-    current_hash TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    timestamp INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON user_sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_ledger_acc_user_asset ON ledger_accounts(user_id, asset);
-CREATE INDEX IF NOT EXISTS idx_orders_pair_status ON orders(pair_id, status);
-CREATE INDEX IF NOT EXISTS idx_trades_pair_ts ON trades(pair_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_engine_events_pair ON engine_events(pair_id, seq_id);
-CREATE INDEX IF NOT EXISTS idx_listings_market ON listings(market_id);
-CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
-CREATE INDEX IF NOT EXISTS idx_listing_events_listing ON listing_events(listing_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_asset_networks_asset ON asset_networks(asset_id);
-CREATE INDEX IF NOT EXISTS idx_mm_bots_account ON mm_bots(account_id);
-CREATE INDEX IF NOT EXISTS idx_crypto_audit_idx ON cryptographic_audit_logs(log_index);
-
--- 11. VOLUME EXECUTION V2 ENGINE (AUTHORITATIVE BOT STATE, ORDERS, TRADES & SIMULATION ISOLATION)
-CREATE TABLE IF NOT EXISTS volume_bots (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    pair_id TEXT NOT NULL REFERENCES market_pairs(id),
-    environment TEXT NOT NULL DEFAULT 'DEMO',
-    execution_mode TEXT NOT NULL DEFAULT 'SIMULATION',
-    execution_side TEXT NOT NULL DEFAULT 'BUY',
-    strategy TEXT NOT NULL DEFAULT 'TWAP',
-    status TEXT NOT NULL DEFAULT 'DRAFT',
-    enabled INTEGER NOT NULL DEFAULT 0,
-    config_version INTEGER NOT NULL DEFAULT 1,
-    config_json TEXT NOT NULL,
-    target_qty_atomic TEXT NOT NULL DEFAULT '0',
-    remaining_qty_atomic TEXT NOT NULL DEFAULT '0',
-    executed_qty_atomic TEXT NOT NULL DEFAULT '0',
-    executed_quote_atomic TEXT NOT NULL DEFAULT '0',
-    total_fees_atomic TEXT NOT NULL DEFAULT '0',
-    weighted_price_num_atomic TEXT NOT NULL DEFAULT '0',
-    daily_executed_quote_atomic TEXT NOT NULL DEFAULT '0',
-    daily_reset_day TEXT NOT NULL DEFAULT '',
-    submitted_orders_count INTEGER NOT NULL DEFAULT 0,
-    accepted_orders_count INTEGER NOT NULL DEFAULT 0,
-    partial_fills_count INTEGER NOT NULL DEFAULT 0,
-    filled_orders_count INTEGER NOT NULL DEFAULT 0,
-    cancelled_orders_count INTEGER NOT NULL DEFAULT 0,
-    rejected_orders_count INTEGER NOT NULL DEFAULT 0,
-    expired_orders_count INTEGER NOT NULL DEFAULT 0,
-    total_trades_count INTEGER NOT NULL DEFAULT 0,
-    total_slippage_bps_sum TEXT NOT NULL DEFAULT '0',
-    checkpoint_json TEXT NOT NULL DEFAULT '{}',
-    risk_state_json TEXT NOT NULL DEFAULT '{}',
-    emergency_stopped INTEGER NOT NULL DEFAULT 0,
-    last_execution_at INTEGER,
-    last_error TEXT,
-    migrated_from_legacy_id TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS volume_bot_orders (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES volume_bots(id) ON DELETE CASCADE,
-    idempotency_key TEXT UNIQUE NOT NULL,
-    pair_id TEXT NOT NULL,
-    execution_mode TEXT NOT NULL DEFAULT 'SIMULATION',
-    side TEXT NOT NULL,
-    order_type TEXT NOT NULL,
-    price_atomic TEXT NOT NULL,
-    amount_atomic TEXT NOT NULL,
-    filled_amount_atomic TEXT NOT NULL DEFAULT '0',
-    remaining_amount_atomic TEXT NOT NULL DEFAULT '0',
-    status TEXT NOT NULL DEFAULT 'SUBMITTED',
-    retry_count INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER,
-    last_error TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS volume_bot_trades (
-    id TEXT PRIMARY KEY,
-    trade_id TEXT NOT NULL,
-    bot_id TEXT NOT NULL REFERENCES volume_bots(id) ON DELETE CASCADE,
-    order_id TEXT NOT NULL,
-    pair_id TEXT NOT NULL,
-    execution_mode TEXT NOT NULL DEFAULT 'SIMULATION',
-    side TEXT NOT NULL,
-    price_atomic TEXT NOT NULL,
-    amount_atomic TEXT NOT NULL,
-    quote_total_atomic TEXT NOT NULL,
-    fee_atomic TEXT NOT NULL DEFAULT '0',
-    fee_asset TEXT NOT NULL,
-    slippage_bps INTEGER NOT NULL DEFAULT 0,
-    timestamp INTEGER NOT NULL,
-    UNIQUE(bot_id, trade_id, execution_mode)
-);
-
-CREATE TABLE IF NOT EXISTS volume_bot_logs (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES volume_bots(id) ON DELETE CASCADE,
-    execution_mode TEXT NOT NULL DEFAULT 'SIMULATION',
-    level TEXT NOT NULL DEFAULT 'INFO',
-    event_type TEXT NOT NULL,
-    message TEXT NOT NULL,
-    details_json TEXT,
-    timestamp INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS volume_bot_sim_events (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES volume_bots(id) ON DELETE CASCADE,
-    pair_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    side TEXT NOT NULL,
-    price_atomic TEXT NOT NULL,
-    amount_atomic TEXT NOT NULL,
-    quote_total_atomic TEXT NOT NULL,
-    fee_atomic TEXT NOT NULL DEFAULT '0',
-    order_id TEXT,
-    trade_id TEXT,
-    details_json TEXT,
-    timestamp INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS volume_bot_config_versions (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES volume_bots(id) ON DELETE CASCADE,
-    config_version INTEGER NOT NULL,
-    config_json TEXT NOT NULL,
-    changed_by TEXT NOT NULL,
-    reason TEXT,
-    created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_vol_bots_owner ON volume_bots(owner_id);
-CREATE INDEX IF NOT EXISTS idx_vol_bots_status ON volume_bots(status, enabled);
-CREATE INDEX IF NOT EXISTS idx_vol_bots_pair_env ON volume_bots(pair_id, environment);
-CREATE INDEX IF NOT EXISTS idx_vol_bot_orders_bot ON volume_bot_orders(bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_vol_bot_trades_bot ON volume_bot_trades(bot_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_vol_bot_logs_bot ON volume_bot_logs(bot_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_vol_bot_sim_bot ON volume_bot_sim_events(bot_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_vol_bot_cfg_hist ON volume_bot_config_versions(bot_id, config_version);
-
--- 12. PHASE 1 WORKLOAD ISOLATION: DURABLE BOT JOB QUEUE, WORKER HEARTBEATS & TRANSACTIONAL OUTBOX
-CREATE TABLE IF NOT EXISTS bot_jobs (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL,
-    bot_type TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    environment TEXT NOT NULL DEFAULT 'DEMO',
-    idempotency_key TEXT UNIQUE NOT NULL,
-    status TEXT NOT NULL DEFAULT 'PENDING',
-    priority INTEGER NOT NULL DEFAULT 100,
-    payload_json TEXT NOT NULL DEFAULT '{}',
-    retry_count INTEGER NOT NULL DEFAULT 0,
-    max_retries INTEGER NOT NULL DEFAULT 3,
-    next_run_at INTEGER NOT NULL,
-    worker_id TEXT,
-    locked_until INTEGER,
-    started_at INTEGER,
-    finished_at INTEGER,
-    failure_reason TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS worker_heartbeats (
-    worker_id TEXT PRIMARY KEY,
-    service_role TEXT NOT NULL,
-    pid INTEGER NOT NULL,
-    hostname TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'HEALTHY',
-    cpu_pct REAL NOT NULL DEFAULT 0,
-    event_loop_lag_ms REAL NOT NULL DEFAULT 0,
-    event_loop_lag_p99_ms REAL NOT NULL DEFAULT 0,
-    memory_rss_mb REAL NOT NULL DEFAULT 0,
-    heap_used_mb REAL NOT NULL DEFAULT 0,
-    active_jobs INTEGER NOT NULL DEFAULT 0,
-    concurrency_limit INTEGER NOT NULL DEFAULT 1,
-    last_heartbeat_at INTEGER NOT NULL,
-    started_at INTEGER NOT NULL,
-    meta_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS outbox_events (
-    id TEXT PRIMARY KEY,
-    aggregate_type TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'PENDING',
-    retry_count INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    published_at INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS idx_bot_jobs_claim ON bot_jobs(status, next_run_at, locked_until);
-CREATE INDEX IF NOT EXISTS idx_bot_jobs_bot ON bot_jobs(bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_role ON worker_heartbeats(service_role, last_heartbeat_at);
-CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at);
 `;
+async function runPgMigrations(dbMgr, options = {}) {
+  const plan = dbMgr.getConnectionPlan();
+  const defs = options.migrationOverrides || loadMigrationDefinitions();
+  const skipAutoMigrate = options.skipAutoMigrate ?? process.env.SKIP_AUTO_MIGRATE === "true";
+  const appliedVersions = [];
+  await dbMgr.runInTransaction(async () => {
+    if (plan.driver === "pg") {
+      await dbMgr.query("SELECT pg_advisory_xact_lock(707458901)");
+    }
+    await dbMgr.execScript(SCHEMA_MIGRATIONS_DDL);
+    const existingRows = await dbMgr.query(
+      "SELECT version, name, checksum, environment, applied_at_ms, execution_ms FROM schema_migrations ORDER BY version ASC"
+    );
+    const existingMap = /* @__PURE__ */ new Map();
+    for (const r of existingRows) {
+      existingMap.set(Number(r.version), r);
+    }
+    for (const def of defs) {
+      const existing = existingMap.get(def.version);
+      if (existing && existing.checksum !== def.checksum) {
+        throw new MigrationChecksumMismatchError(def.version, def.name, existing.checksum, def.checksum);
+      }
+    }
+    const pendingDefs = defs.filter((d) => !existingMap.has(d.version));
+    if (pendingDefs.length > 0 && skipAutoMigrate) {
+      throw new PendingProductionMigrationError(pendingDefs.map((p) => p.version));
+    }
+    for (const def of pendingDefs) {
+      const t0 = Date.now();
+      await dbMgr.execScript(def.upSql);
+      const elapsed = Math.max(0, Date.now() - t0);
+      await dbMgr.execute(
+        `INSERT INTO schema_migrations (version, name, checksum, environment, applied_at_ms, execution_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [def.version, def.name, def.checksum, plan.env, Date.now(), elapsed]
+      );
+      appliedVersions.push(def.version);
+    }
+    const envMeta = await dbMgr.queryOne(
+      "SELECT environment, expected_database FROM db_environment_metadata WHERE id = 1"
+    );
+    if (envMeta && envMeta.environment !== plan.env) {
+      throw new EnvironmentIsolationError(
+        "DB_METADATA_ENV_MISMATCH",
+        `Database belongs to environment "${envMeta.environment}" (${envMeta.expected_database}) but runtime is configured as "${plan.env}". Cross-environment contamination blocked.`
+      );
+    }
+    await dbMgr.execute(
+      `INSERT INTO db_environment_metadata (id, environment, expected_database)
+       VALUES (1, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET updated_at = NOW()`,
+      [plan.env, plan.profile.databaseName]
+    );
+  });
+  return { appliedVersions, environment: plan.env };
+}
+
+// src/server/db/migrations.ts
 async function runMigrations(dbMgr) {
-  const db = dbMgr.getDb();
-  db.run(SCHEMA_SQL);
+  await runPgMigrations(dbMgr);
   const now = Date.now();
   const systemAccounts = [
     { userId: "sys_treasury", asset: "IDR" },
@@ -744,465 +1134,436 @@ async function runMigrations(dbMgr) {
     { userId: "sys_fee_vault", asset: "DNA" },
     { userId: "sys_fee_vault", asset: "USDT" }
   ];
-  for (const acc of systemAccounts) {
-    const id = `acc_${acc.userId}_${acc.asset}_AVAILABLE`;
-    const existing = dbMgr.queryOne("SELECT id FROM ledger_accounts WHERE id = ?", [id]);
-    if (!existing) {
-      dbMgr.execute(
+  await dbMgr.runInTransaction(async () => {
+    for (const acc of systemAccounts) {
+      const id = `acc_${acc.userId}_${acc.asset}_AVAILABLE`;
+      await dbMgr.execute(
         `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-         VALUES (?, ?, ?, 'AVAILABLE', 0, ?)`,
+         VALUES (?, ?, ?, 'AVAILABLE', 0, ?)
+         ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
         [id, acc.userId, acc.asset, now]
       );
     }
-  }
-  const pairCount = dbMgr.queryOne("SELECT COUNT(*) as count FROM market_pairs");
-  if (!pairCount || pairCount.count === 0) {
-    const defaultPairs = [
-      { id: "BTC/IDR", base: "BTC", quote: "IDR", basePrec: 8, quotePrec: 0, minSize: 1e4, maker: 10, taker: 15 },
-      { id: "ETH/IDR", base: "ETH", quote: "IDR", basePrec: 6, quotePrec: 0, minSize: 1e5, maker: 10, taker: 15 },
-      { id: "SOL/IDR", base: "SOL", quote: "IDR", basePrec: 4, quotePrec: 0, minSize: 1e6, maker: 10, taker: 15 },
-      { id: "DNA/IDR", base: "DNA", quote: "IDR", basePrec: 2, quotePrec: 0, minSize: 1e6, maker: 10, taker: 15 },
-      { id: "USDT/IDR", base: "USDT", quote: "IDR", basePrec: 2, quotePrec: 0, minSize: 100, maker: 5, taker: 10 }
-    ];
-    for (const p of defaultPairs) {
-      dbMgr.execute(
-        `INSERT INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'OPEN')`,
-        [p.id, p.base, p.quote, p.basePrec, p.quotePrec, p.minSize, p.maker, p.taker]
-      );
-    }
-  }
-  const listingCount = dbMgr.queryOne("SELECT COUNT(*) as count FROM listings");
-  if (!listingCount || listingCount.count === 0) {
-    const initialListingsSeed = [
-      {
-        id: "list_mock_01",
-        market_id: "MOCK/IDR",
-        base: "MOCK",
-        quote: "IDR",
-        status: "PREPARING",
-        mm_phase: "ORDER_SETUP_OPEN",
-        trading_status: "PREPARATION_ONLY",
-        deposit_status: "OPEN",
-        withdrawal_status: "CLOSED",
-        public_visibility: "UPCOMING",
-        assigned_mm: "usr_mm_01",
-        price: 25e3,
-        sch_at: now - 36e5 * 2,
-        mm_fund_at: now - 36e5,
-        mm_setup_at: now - 18e5,
-        trade_at: now + 18e5,
-        badge_at: now + 864e5 * 3,
-        dep_at: now - 36e5,
-        wth_at: now + 864e5,
-        min_base: 5e3,
-        min_quote: 1e8,
-        spread: 0.35
-      },
-      {
-        id: "list_aurora_01",
-        market_id: "AURORA/IDR",
-        base: "AURORA",
-        quote: "IDR",
-        status: "SCHEDULED",
-        mm_phase: "NOT_STARTED",
-        trading_status: "CLOSED",
-        deposit_status: "CLOSED",
-        withdrawal_status: "CLOSED",
-        public_visibility: "UPCOMING",
-        assigned_mm: "usr_mm_01",
-        price: 15e3,
-        sch_at: now - 36e5,
-        mm_fund_at: now + 36e5,
-        mm_setup_at: now + 72e5,
-        trade_at: now + 108e5,
-        badge_at: now + 108e5 + 864e5 * 3,
-        dep_at: now + 36e5,
-        wth_at: now + 864e5 * 2,
-        min_base: 2e3,
-        min_quote: 5e7,
-        spread: 0.4
-      }
-    ];
-    for (const l of initialListingsSeed) {
-      const pairExists = dbMgr.queryOne("SELECT id FROM market_pairs WHERE id = ?", [l.market_id]);
-      if (!pairExists) {
-        dbMgr.execute(
+    const pairCount = await dbMgr.queryOne("SELECT COUNT(*) as count FROM market_pairs");
+    if (!pairCount || Number(pairCount.count) === 0) {
+      const defaultPairs = [
+        { id: "BTC/IDR", base: "BTC", quote: "IDR", basePrec: 8, quotePrec: 0, minSize: 1e4, maker: 10, taker: 15 },
+        { id: "ETH/IDR", base: "ETH", quote: "IDR", basePrec: 6, quotePrec: 0, minSize: 1e5, maker: 10, taker: 15 },
+        { id: "SOL/IDR", base: "SOL", quote: "IDR", basePrec: 4, quotePrec: 0, minSize: 1e6, maker: 10, taker: 15 },
+        { id: "DNA/IDR", base: "DNA", quote: "IDR", basePrec: 2, quotePrec: 0, minSize: 1e6, maker: 10, taker: 15 },
+        { id: "USDT/IDR", base: "USDT", quote: "IDR", basePrec: 2, quotePrec: 0, minSize: 100, maker: 5, taker: 10 }
+      ];
+      for (const p of defaultPairs) {
+        await dbMgr.execute(
           `INSERT INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
-           VALUES (?, ?, ?, 2, 0, 100, 10, 15, 0, ?)`,
-          [l.market_id, l.base, l.quote, l.trading_status]
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'OPEN')
+           ON CONFLICT (id) DO NOTHING`,
+          [p.id, p.base, p.quote, p.basePrec, p.quotePrec, p.minSize, p.maker, p.taker]
         );
       }
-      dbMgr.execute(
-        `INSERT INTO listings (
-          id, market_id, status, mm_phase, trading_status, deposit_status, withdrawal_status,
-          public_visibility, assigned_mm_account, initial_price, price_precision, amount_precision,
-          min_order_amount, maker_fee_bps, taker_fee_bps, approved_by, approved_at, scheduled_at,
-          new_badge_expires_at, version, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 2, 1, 10, 15, 'usr_admin_01', ?, ?, ?, 1, ?, ?)`,
-        [
-          l.id,
-          l.market_id,
-          l.status,
-          l.mm_phase,
-          l.trading_status,
-          l.deposit_status,
-          l.withdrawal_status,
-          l.public_visibility,
-          l.assigned_mm,
-          l.price,
-          l.sch_at,
-          l.sch_at,
-          l.badge_at,
-          l.sch_at,
-          now
-        ]
-      );
-      dbMgr.execute(
-        `INSERT INTO listing_schedules (
-          id, listing_id, market_id, timezone, scheduled_listing_at, mm_funding_opens_at,
-          mm_setup_opens_at, trading_opens_at, new_badge_expires_at, deposit_opens_at,
-          withdrawal_opens_at, minimum_mm_base_inventory, minimum_mm_quote_inventory,
-          minimum_bid_depth, minimum_ask_depth, maximum_initial_spread_pct, schedule_version,
-          created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, 'Asia/Jakarta', ?, ?, ?, ?, ?, ?, ?, ?, ?, 5, 5, ?, 1, 'usr_admin_01', ?, ?)`,
-        [
-          `sch_${l.id}`,
-          l.id,
-          l.market_id,
-          l.sch_at,
-          l.mm_fund_at,
-          l.mm_setup_at,
-          l.trade_at,
-          l.badge_at,
-          l.dep_at,
-          l.wth_at,
-          l.min_base,
-          l.min_quote,
-          l.spread,
-          l.sch_at,
-          now
-        ]
-      );
-      dbMgr.execute(
-        `INSERT INTO listing_events (
-          id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version
-        ) VALUES (?, ?, 'LISTING_INITIALIZED', 'DRAFT', ?, 'usr_admin_01', ?, 1)`,
-        [`evt_init_${l.id}`, l.id, l.status, now]
-      );
     }
-  }
-  try {
-    const assetCols = dbMgr.query("PRAGMA table_info(assets)").map((c) => c.name);
-    const newCols = [
-      { name: "primary_chain", type: "TEXT" },
-      { name: "token_standard", type: "TEXT" },
-      { name: "contract_address", type: "TEXT" },
-      { name: "total_supply", type: "REAL" },
-      { name: "max_supply", type: "REAL" },
-      { name: "circulating_supply", type: "REAL" },
-      { name: "description", type: "TEXT" },
-      { name: "website_url", type: "TEXT" },
-      { name: "whitepaper_url", type: "TEXT" },
-      { name: "explorer_url", type: "TEXT" },
-      { name: "genesis_date", type: "TEXT" },
-      { name: "initial_price", type: "REAL" },
-      { name: "status", type: "TEXT DEFAULT 'ACTIVE'" }
-    ];
-    for (const col of newCols) {
-      if (!assetCols.includes(col.name)) {
-        dbMgr.execute(`ALTER TABLE assets ADD COLUMN ${col.name} ${col.type}`);
+    const listingCount = await dbMgr.queryOne("SELECT COUNT(*) as count FROM listings");
+    if (!listingCount || Number(listingCount.count) === 0) {
+      const initialListingsSeed = [
+        {
+          id: "list_mock_01",
+          market_id: "MOCK/IDR",
+          base: "MOCK",
+          quote: "IDR",
+          status: "PREPARING",
+          mm_phase: "ORDER_SETUP_OPEN",
+          trading_status: "PREPARATION_ONLY",
+          deposit_status: "OPEN",
+          withdrawal_status: "CLOSED",
+          public_visibility: "UPCOMING",
+          assigned_mm: "usr_mm_01",
+          price: 25e3,
+          sch_at: now - 36e5 * 2,
+          mm_fund_at: now - 36e5,
+          mm_setup_at: now - 18e5,
+          trade_at: now + 18e5,
+          badge_at: now + 864e5 * 3,
+          dep_at: now - 36e5,
+          wth_at: now + 864e5,
+          min_base: 5e3,
+          min_quote: 1e8,
+          spread: 0.35
+        },
+        {
+          id: "list_aurora_01",
+          market_id: "AURORA/IDR",
+          base: "AURORA",
+          quote: "IDR",
+          status: "SCHEDULED",
+          mm_phase: "NOT_STARTED",
+          trading_status: "CLOSED",
+          deposit_status: "CLOSED",
+          withdrawal_status: "CLOSED",
+          public_visibility: "UPCOMING",
+          assigned_mm: "usr_mm_01",
+          price: 15e3,
+          sch_at: now - 36e5,
+          mm_fund_at: now + 36e5,
+          mm_setup_at: now + 72e5,
+          trade_at: now + 108e5,
+          badge_at: now + 108e5 + 864e5 * 3,
+          dep_at: now + 36e5,
+          wth_at: now + 864e5 * 2,
+          min_base: 2e3,
+          min_quote: 5e7,
+          spread: 0.4
+        }
+      ];
+      for (const l of initialListingsSeed) {
+        await dbMgr.execute(
+          `INSERT INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
+           VALUES (?, ?, ?, 2, 0, 100, 10, 15, 0, ?)
+           ON CONFLICT (id) DO NOTHING`,
+          [l.market_id, l.base, l.quote, l.trading_status]
+        );
+        await dbMgr.execute(
+          `INSERT INTO listings (
+            id, market_id, status, mm_phase, trading_status, deposit_status, withdrawal_status,
+            public_visibility, assigned_mm_account, initial_price, price_precision, amount_precision,
+            min_order_amount, maker_fee_bps, taker_fee_bps, approved_by, approved_at, scheduled_at,
+            new_badge_expires_at, version, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 2, 1, 10, 15, 'usr_admin_01', ?, ?, ?, 1, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+          [
+            l.id,
+            l.market_id,
+            l.status,
+            l.mm_phase,
+            l.trading_status,
+            l.deposit_status,
+            l.withdrawal_status,
+            l.public_visibility,
+            l.assigned_mm,
+            l.price,
+            l.sch_at,
+            l.sch_at,
+            l.badge_at,
+            l.sch_at,
+            now
+          ]
+        );
+        await dbMgr.execute(
+          `INSERT INTO listing_schedules (
+            id, listing_id, market_id, timezone, scheduled_listing_at, mm_funding_opens_at,
+            mm_setup_opens_at, trading_opens_at, new_badge_expires_at, deposit_opens_at,
+            withdrawal_opens_at, minimum_mm_base_inventory, minimum_mm_quote_inventory,
+            minimum_bid_depth, minimum_ask_depth, maximum_initial_spread_pct, schedule_version,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, 'Asia/Jakarta', ?, ?, ?, ?, ?, ?, ?, ?, ?, 5, 5, ?, 1, 'usr_admin_01', ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+          [
+            `sch_${l.id}`,
+            l.id,
+            l.market_id,
+            l.sch_at,
+            l.mm_fund_at,
+            l.mm_setup_at,
+            l.trade_at,
+            l.badge_at,
+            l.dep_at,
+            l.wth_at,
+            l.min_base,
+            l.min_quote,
+            l.spread,
+            l.sch_at,
+            now
+          ]
+        );
+        await dbMgr.execute(
+          `INSERT INTO listing_events (
+            id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version
+          ) VALUES (?, ?, 'LISTING_INITIALIZED', 'DRAFT', ?, 'usr_admin_01', ?, 1)
+          ON CONFLICT (id) DO NOTHING`,
+          [`evt_init_${l.id}`, l.id, l.status, now]
+        );
       }
     }
-  } catch (e) {
-  }
-  const assetCount = dbMgr.queryOne("SELECT COUNT(*) as count FROM assets");
-  if (!assetCount || assetCount.count === 0) {
-    const assetsSeed = [
-      {
-        id: "ast_idr",
-        symbol: "IDR",
-        name: "Rupiah Indonesia (Virtual)",
-        decimals: 0,
-        category: "FIAT",
-        color: "#22D3EE",
-        listingId: null,
-        primaryChain: "Bank Indonesia / National Settlement",
-        tokenStandard: "Fiat / Virtual Account & QRIS",
-        contractAddress: "Bank Indonesia BI-FAST & QRIS Gateway",
-        totalSupply: 1e12,
-        maxSupply: null,
-        circulatingSupply: 1e12,
-        description: "Mata uang fiat resmi Republik Indonesia untuk deposit instan via Virtual Account Bank (BCA, Mandiri) dan QRIS.",
-        websiteUrl: "https://www.bi.go.id",
-        whitepaperUrl: null,
-        explorerUrl: null,
-        genesisDate: "1945-10-30",
-        initialPrice: 1,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_btc",
-        symbol: "BTC",
-        name: "Bitcoin (Spot)",
-        decimals: 8,
-        category: "CRYPTO",
-        color: "#F7931A",
-        listingId: null,
-        primaryChain: "Bitcoin Native (UTXO)",
-        tokenStandard: "Native (SegWit & Lightning)",
-        contractAddress: "Layer 1 Genesis Blockchain",
-        totalSupply: 1978e4,
-        maxSupply: 21e6,
-        circulatingSupply: 1978e4,
-        description: "Aset kripto terdesentralisasi pertama di dunia dan penyimpan nilai digital dengan pasokan terbatas 21 Juta BTC.",
-        websiteUrl: "https://bitcoin.org",
-        whitepaperUrl: "https://bitcoin.org/bitcoin.pdf",
-        explorerUrl: "https://mempool.space",
-        genesisDate: "2009-01-03",
-        initialPrice: 155e7,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_eth",
-        symbol: "ETH",
-        name: "Ethereum (Spot)",
-        decimals: 18,
-        category: "CRYPTO",
-        color: "#627EEA",
-        listingId: null,
-        primaryChain: "Ethereum Mainnet (EVM)",
-        tokenStandard: "Native / ERC-20 Standard Parent",
-        contractAddress: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
-        totalSupply: 12025e4,
-        maxSupply: null,
-        circulatingSupply: 12025e4,
-        description: "Platform komputasi terdesentralisasi dunia untuk smart contract, DeFi, dan ekosistem aplikasi Web3 global.",
-        websiteUrl: "https://ethereum.org",
-        whitepaperUrl: "https://ethereum.org/en/whitepaper/",
-        explorerUrl: "https://etherscan.io",
-        genesisDate: "2015-07-30",
-        initialPrice: 425e5,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_usdt",
-        symbol: "USDT",
-        name: "Tether USD",
-        decimals: 6,
-        category: "CRYPTO",
-        color: "#26A17B",
-        listingId: null,
-        primaryChain: "TRON / Ethereum Multichain",
-        tokenStandard: "TRC-20 / ERC-20 / SPL",
-        contractAddress: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-        totalSupply: 118e9,
-        maxSupply: null,
-        circulatingSupply: 118e9,
-        description: "Stablecoin terbesar di dunia terpatok 1:1 terhadap Dolar AS yang didukung oleh cadangan kas dan surat berharga.",
-        websiteUrl: "https://tether.to",
-        whitepaperUrl: "https://tether.to/en/transparency/",
-        explorerUrl: "https://tronscan.org",
-        genesisDate: "2014-10-06",
-        initialPrice: 16200,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_sol",
-        symbol: "SOL",
-        name: "Solana (Spot)",
-        decimals: 9,
-        category: "CRYPTO",
-        color: "#14F195",
-        listingId: null,
-        primaryChain: "Solana (Sealevel Engine)",
-        tokenStandard: "Native (SPL Token)",
-        contractAddress: "So11111111111111111111111111111111111111112",
-        totalSupply: 585e6,
-        maxSupply: null,
-        circulatingSupply: 468e6,
-        description: "Blockchain Layer 1 berkecepatan tinggi dengan mekanisme Proof of History untuk throughput transaksi hingga ribuan TPS.",
-        websiteUrl: "https://solana.com",
-        whitepaperUrl: "https://solana.com/solana-whitepaper.pdf",
-        explorerUrl: "https://solscan.io",
-        genesisDate: "2020-03-16",
-        initialPrice: 285e4,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_dna",
-        symbol: "DNA",
-        name: "Denata Network Asset",
-        decimals: 2,
-        category: "TOKEN",
-        color: "#8B5CF6",
-        listingId: null,
-        primaryChain: "Ethereum (ERC-20)",
-        tokenStandard: "ERC-20",
-        contractAddress: "0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0",
-        totalSupply: 5e8,
-        maxSupply: 1e9,
-        circulatingSupply: 15e7,
-        description: "Denata Network Asset: Native utility dan governance token ekosistem likuiditas SilentSmile Exchange.",
-        websiteUrl: "https://denata.network",
-        whitepaperUrl: "https://denata.network/whitepaper",
-        explorerUrl: "https://etherscan.io/token/0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0",
-        genesisDate: "2024-01-15",
-        initialPrice: 14500,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_aurora",
-        symbol: "AURORA",
-        name: "Aurora Protocol",
-        decimals: 3,
-        category: "TOKEN",
-        color: "#A855F7",
-        listingId: "list_aurora_01",
-        primaryChain: "Ethereum (ERC-20)",
-        tokenStandard: "ERC-20",
-        contractAddress: "0xaaaa111122223333444455556666777788889999",
-        totalSupply: 1e9,
-        maxSupply: 1e9,
-        circulatingSupply: 25e7,
-        description: "Aurora Protocol token untuk smart contract layer dan integrasi komputasi terdesentralisasi.",
-        websiteUrl: "https://aurora.internal",
-        whitepaperUrl: null,
-        explorerUrl: "https://etherscan.io",
-        genesisDate: "2025-06-01",
-        initialPrice: 12500,
-        status: "ACTIVE"
-      },
-      {
-        id: "ast_mock",
-        symbol: "MOCK",
-        name: "Mock Genesis Asset",
-        decimals: 2,
-        category: "TOKEN",
-        color: "#EC4899",
-        listingId: "list_mock_01",
-        primaryChain: "Ethereum Sepolia (ERC-20)",
-        tokenStandard: "ERC-20 Testnet",
-        contractAddress: "0xmock99887766554433221100aabbccddeeff0011",
-        totalSupply: 5e7,
-        maxSupply: 5e7,
-        circulatingSupply: 1e7,
-        description: "Mock Genesis Asset untuk simulasi stress-testing matching engine dan initial listing.",
-        websiteUrl: null,
-        whitepaperUrl: null,
-        explorerUrl: "https://sepolia.etherscan.io",
-        genesisDate: "2026-01-01",
-        initialPrice: 2e3,
-        status: "ACTIVE"
+    const assetCount = await dbMgr.queryOne("SELECT COUNT(*) as count FROM assets");
+    if (!assetCount || Number(assetCount.count) === 0) {
+      const assetsSeed = [
+        {
+          id: "ast_idr",
+          symbol: "IDR",
+          name: "Rupiah Indonesia (Virtual)",
+          decimals: 0,
+          category: "FIAT",
+          color: "#22D3EE",
+          listingId: null,
+          primaryChain: "Bank Indonesia / National Settlement",
+          tokenStandard: "Fiat / Virtual Account & QRIS",
+          contractAddress: "Bank Indonesia BI-FAST & QRIS Gateway",
+          totalSupply: 1e12,
+          maxSupply: null,
+          circulatingSupply: 1e12,
+          description: "Mata uang fiat resmi Republik Indonesia untuk deposit instan via Virtual Account Bank (BCA, Mandiri) dan QRIS.",
+          websiteUrl: "https://www.bi.go.id",
+          whitepaperUrl: null,
+          explorerUrl: null,
+          genesisDate: "1945-10-30",
+          initialPrice: 1,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_btc",
+          symbol: "BTC",
+          name: "Bitcoin (Spot)",
+          decimals: 8,
+          category: "CRYPTO",
+          color: "#F7931A",
+          listingId: null,
+          primaryChain: "Bitcoin Native (UTXO)",
+          tokenStandard: "Native (SegWit & Lightning)",
+          contractAddress: "Layer 1 Genesis Blockchain",
+          totalSupply: 1978e4,
+          maxSupply: 21e6,
+          circulatingSupply: 1978e4,
+          description: "Aset kripto terdesentralisasi pertama di dunia dan penyimpan nilai digital dengan pasokan terbatas 21 Juta BTC.",
+          websiteUrl: "https://bitcoin.org",
+          whitepaperUrl: "https://bitcoin.org/bitcoin.pdf",
+          explorerUrl: "https://mempool.space",
+          genesisDate: "2009-01-03",
+          initialPrice: 155e7,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_eth",
+          symbol: "ETH",
+          name: "Ethereum (Spot)",
+          decimals: 18,
+          category: "CRYPTO",
+          color: "#627EEA",
+          listingId: null,
+          primaryChain: "Ethereum Mainnet (EVM)",
+          tokenStandard: "Native / ERC-20 Standard Parent",
+          contractAddress: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          totalSupply: 12025e4,
+          maxSupply: null,
+          circulatingSupply: 12025e4,
+          description: "Platform komputasi terdesentralisasi dunia untuk smart contract, DeFi, dan ekosistem aplikasi Web3 global.",
+          websiteUrl: "https://ethereum.org",
+          whitepaperUrl: "https://ethereum.org/en/whitepaper/",
+          explorerUrl: "https://etherscan.io",
+          genesisDate: "2015-07-30",
+          initialPrice: 425e5,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_usdt",
+          symbol: "USDT",
+          name: "Tether USD",
+          decimals: 6,
+          category: "CRYPTO",
+          color: "#26A17B",
+          listingId: null,
+          primaryChain: "TRON / Ethereum Multichain",
+          tokenStandard: "TRC-20 / ERC-20 / SPL",
+          contractAddress: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+          totalSupply: 118e9,
+          maxSupply: null,
+          circulatingSupply: 118e9,
+          description: "Stablecoin terbesar di dunia terpatok 1:1 terhadap Dolar AS yang didukung oleh cadangan kas dan surat berharga.",
+          websiteUrl: "https://tether.to",
+          whitepaperUrl: "https://tether.to/en/transparency/",
+          explorerUrl: "https://tronscan.org",
+          genesisDate: "2014-10-06",
+          initialPrice: 16200,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_sol",
+          symbol: "SOL",
+          name: "Solana (Spot)",
+          decimals: 9,
+          category: "CRYPTO",
+          color: "#14F195",
+          listingId: null,
+          primaryChain: "Solana (Sealevel Engine)",
+          tokenStandard: "Native (SPL Token)",
+          contractAddress: "So11111111111111111111111111111111111111112",
+          totalSupply: 585e6,
+          maxSupply: null,
+          circulatingSupply: 468e6,
+          description: "Blockchain Layer 1 berkecepatan tinggi dengan mekanisme Proof of History untuk throughput transaksi hingga ribuan TPS.",
+          websiteUrl: "https://solana.com",
+          whitepaperUrl: "https://solana.com/solana-whitepaper.pdf",
+          explorerUrl: "https://solscan.io",
+          genesisDate: "2020-03-16",
+          initialPrice: 285e4,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_dna",
+          symbol: "DNA",
+          name: "Denata Network Asset",
+          decimals: 2,
+          category: "TOKEN",
+          color: "#8B5CF6",
+          listingId: null,
+          primaryChain: "Ethereum (ERC-20)",
+          tokenStandard: "ERC-20",
+          contractAddress: "0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0",
+          totalSupply: 5e8,
+          maxSupply: 1e9,
+          circulatingSupply: 15e7,
+          description: "Denata Network Asset: Native utility dan governance token ekosistem likuiditas SilentSmile Exchange.",
+          websiteUrl: "https://denata.network",
+          whitepaperUrl: "https://denata.network/whitepaper",
+          explorerUrl: "https://etherscan.io/token/0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0",
+          genesisDate: "2024-01-15",
+          initialPrice: 14500,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_aurora",
+          symbol: "AURORA",
+          name: "Aurora Protocol",
+          decimals: 3,
+          category: "TOKEN",
+          color: "#A855F7",
+          listingId: "list_aurora_01",
+          primaryChain: "Ethereum (ERC-20)",
+          tokenStandard: "ERC-20",
+          contractAddress: "0xaaaa111122223333444455556666777788889999",
+          totalSupply: 1e9,
+          maxSupply: 1e9,
+          circulatingSupply: 25e7,
+          description: "Aurora Protocol token untuk smart contract layer dan integrasi komputasi terdesentralisasi.",
+          websiteUrl: "https://aurora.internal",
+          whitepaperUrl: null,
+          explorerUrl: "https://etherscan.io",
+          genesisDate: "2025-06-01",
+          initialPrice: 12500,
+          status: "ACTIVE"
+        },
+        {
+          id: "ast_mock",
+          symbol: "MOCK",
+          name: "Mock Genesis Asset",
+          decimals: 2,
+          category: "TOKEN",
+          color: "#EC4899",
+          listingId: "list_mock_01",
+          primaryChain: "Ethereum Sepolia (ERC-20)",
+          tokenStandard: "ERC-20 Testnet",
+          contractAddress: "0xmock99887766554433221100aabbccddeeff0011",
+          totalSupply: 5e7,
+          maxSupply: 5e7,
+          circulatingSupply: 1e7,
+          description: "Mock Genesis Asset untuk simulasi stress-testing matching engine dan initial listing.",
+          websiteUrl: null,
+          whitepaperUrl: null,
+          explorerUrl: "https://sepolia.etherscan.io",
+          genesisDate: "2026-01-01",
+          initialPrice: 2e3,
+          status: "ACTIVE"
+        }
+      ];
+      for (const a of assetsSeed) {
+        await dbMgr.execute(
+          `INSERT INTO assets (
+            id, symbol, name, decimals, category, color, deposit_enabled, withdrawal_enabled, listing_id,
+            primary_chain, token_standard, contract_address, total_supply, max_supply, circulating_supply,
+            description, website_url, whitepaper_url, explorer_url, genesis_date, initial_price, status,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+          [
+            a.id,
+            a.symbol,
+            a.name,
+            a.decimals,
+            a.category,
+            a.color,
+            a.listingId,
+            a.primaryChain,
+            a.tokenStandard,
+            a.contractAddress,
+            a.totalSupply,
+            a.maxSupply,
+            a.circulatingSupply,
+            a.description,
+            a.websiteUrl,
+            a.whitepaperUrl,
+            a.explorerUrl,
+            a.genesisDate,
+            a.initialPrice,
+            a.status,
+            now,
+            now
+          ]
+        );
       }
-    ];
-    for (const a of assetsSeed) {
-      dbMgr.execute(
-        `INSERT INTO assets (
-          id, symbol, name, decimals, category, color, deposit_enabled, withdrawal_enabled, listing_id,
-          primary_chain, token_standard, contract_address, total_supply, max_supply, circulating_supply,
-          description, website_url, whitepaper_url, explorer_url, genesis_date, initial_price, status,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          a.id,
-          a.symbol,
-          a.name,
-          a.decimals,
-          a.category,
-          a.color,
-          a.listingId,
-          a.primaryChain,
-          a.tokenStandard,
-          a.contractAddress,
-          a.totalSupply,
-          a.maxSupply,
-          a.circulatingSupply,
-          a.description,
-          a.websiteUrl,
-          a.whitepaperUrl,
-          a.explorerUrl,
-          a.genesisDate,
-          a.initialPrice,
-          a.status,
-          now,
-          now
-        ]
-      );
+      const networksSeed = [
+        { assetId: "ast_idr", netId: "idr-va-bca", name: "BCA Virtual Account", chain: "EVM", curr: "IDR", contract: null, dec: 0, minDep: 1e4, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 4500, minWtd: 5e4, memo: 0, txUrl: "https://bankbca.co.id/ref/{txHash}", addrUrl: "https://bankbca.co.id", rpc: null },
+        { assetId: "ast_idr", netId: "idr-qris", name: "QRIS Real-Time National QR", chain: "EVM", curr: "IDR", contract: null, dec: 0, minDep: 5e3, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 2500, minWtd: 25e3, memo: 0, txUrl: "https://aspi.or.id/{txHash}", addrUrl: "https://aspi.or.id", rpc: null },
+        { assetId: "ast_btc", netId: "btc-mainnet", name: "Bitcoin Native (SegWit)", chain: "BITCOIN", curr: "BTC", contract: null, dec: 8, minDep: 1e-4, conf: 2, depStatus: "OPEN", wtdStatus: "OPEN", fee: 2e-4, minWtd: 5e-4, memo: 0, txUrl: "https://mempool.space/tx/{txHash}", addrUrl: "https://mempool.space/address/{address}", rpc: "https://bitcoin-mainnet.silent-node.internal:8332" },
+        { assetId: "ast_btc", netId: "btc-lightning", name: "Lightning Network (Instant)", chain: "BITCOIN", curr: "BTC", contract: null, dec: 8, minDep: 5e-5, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1e-5, minWtd: 1e-4, memo: 1, txUrl: "https://1ml.com/tx/{txHash}", addrUrl: "https://1ml.com", rpc: null },
+        { assetId: "ast_eth", netId: "eth-mainnet", name: "Ethereum Mainnet (ERC-20)", chain: "EVM", curr: "ETH", contract: null, dec: 18, minDep: 5e-3, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 15e-4, minWtd: 0.01, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
+        { assetId: "ast_eth", netId: "eth-arbitrum", name: "Arbitrum One (L2 Low Cost)", chain: "EVM", curr: "ETH", contract: null, dec: 18, minDep: 1e-3, conf: 20, depStatus: "OPEN", wtdStatus: "OPEN", fee: 3e-4, minWtd: 5e-3, memo: 0, txUrl: "https://arbiscan.io/tx/{txHash}", addrUrl: "https://arbiscan.io/address/{address}", rpc: "https://arb1.arbitrum.io/rpc" },
+        { assetId: "ast_usdt", netId: "usdt-trc20", name: "TRON (TRC-20)", chain: "TRON", curr: "TRX", contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", dec: 6, minDep: 1, conf: 19, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1.5, minWtd: 10, memo: 0, txUrl: "https://tronscan.org/#/transaction/{txHash}", addrUrl: "https://tronscan.org/#/address/{address}", rpc: "https://api.trongrid.io" },
+        { assetId: "ast_usdt", netId: "usdt-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xdac17f958d2ee523a2206206994597c13d831ec7", dec: 6, minDep: 10, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 4.5, minWtd: 25, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
+        { assetId: "ast_usdt", netId: "usdt-arbitrum", name: "Arbitrum One (ERC-20 L2)", chain: "EVM", curr: "ETH", contract: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", dec: 6, minDep: 1, conf: 20, depStatus: "OPEN", wtdStatus: "OPEN", fee: 0.8, minWtd: 5, memo: 0, txUrl: "https://arbiscan.io/tx/{txHash}", addrUrl: "https://arbiscan.io/address/{address}", rpc: "https://arb1.arbitrum.io/rpc" },
+        { assetId: "ast_usdt", netId: "usdt-solana", name: "Solana (SPL)", chain: "SOLANA", curr: "SOL", contract: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", dec: 6, minDep: 1, conf: 32, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1, minWtd: 5, memo: 0, txUrl: "https://solscan.io/tx/{txHash}", addrUrl: "https://solscan.io/account/{address}", rpc: "https://api.mainnet-beta.solana.com" },
+        { assetId: "ast_sol", netId: "solana-mainnet", name: "Solana Mainnet", chain: "SOLANA", curr: "SOL", contract: null, dec: 9, minDep: 0.05, conf: 32, depStatus: "OPEN", wtdStatus: "OPEN", fee: 5e-3, minWtd: 0.1, memo: 0, txUrl: "https://solscan.io/tx/{txHash}", addrUrl: "https://solscan.io/account/{address}", rpc: "https://api.mainnet-beta.solana.com" },
+        { assetId: "ast_dna", netId: "dna-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0", dec: 2, minDep: 10, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 25, minWtd: 50, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
+        { assetId: "ast_aurora", netId: "aurora-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xaaaa111122223333444455556666777788889999", dec: 3, minDep: 1, conf: 12, depStatus: "OPEN", wtdStatus: "CLOSED", fee: 0.5, minWtd: 5, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: null },
+        { assetId: "ast_mock", netId: "mock-erc20", name: "Ethereum Sepolia (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xmock99887766554433221100aabbccddeeff0011", dec: 2, minDep: 5, conf: 6, depStatus: "OPEN", wtdStatus: "CLOSED", fee: 2, minWtd: 10, memo: 0, txUrl: "https://sepolia.etherscan.io/tx/{txHash}", addrUrl: "https://sepolia.etherscan.io/address/{address}", rpc: null }
+      ];
+      for (const n of networksSeed) {
+        await dbMgr.execute(
+          `INSERT INTO asset_networks (
+            id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
+            decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
+            withdrawal_fee, min_withdrawal, is_memo_required, explorer_tx_url, explorer_address_url,
+            rpc_endpoint, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (asset_id, network_id) DO NOTHING`,
+          [
+            `net_${n.assetId}_${n.netId}`,
+            n.assetId,
+            n.netId,
+            n.name,
+            n.chain,
+            n.curr,
+            n.contract,
+            n.dec,
+            n.minDep,
+            n.conf,
+            n.depStatus,
+            n.wtdStatus,
+            n.fee,
+            n.minWtd,
+            n.memo,
+            n.txUrl,
+            n.addrUrl,
+            n.rpc,
+            now,
+            now
+          ]
+        );
+      }
     }
-    const networksSeed = [
-      // IDR
-      { assetId: "ast_idr", netId: "idr-va-bca", name: "BCA Virtual Account", chain: "EVM", curr: "IDR", contract: null, dec: 0, minDep: 1e4, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 4500, minWtd: 5e4, memo: 0, txUrl: "https://bankbca.co.id/ref/{txHash}", addrUrl: "https://bankbca.co.id", rpc: null },
-      { assetId: "ast_idr", netId: "idr-qris", name: "QRIS Real-Time National QR", chain: "EVM", curr: "IDR", contract: null, dec: 0, minDep: 5e3, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 2500, minWtd: 25e3, memo: 0, txUrl: "https://aspi.or.id/{txHash}", addrUrl: "https://aspi.or.id", rpc: null },
-      // BTC
-      { assetId: "ast_btc", netId: "btc-mainnet", name: "Bitcoin Native (SegWit)", chain: "BITCOIN", curr: "BTC", contract: null, dec: 8, minDep: 1e-4, conf: 2, depStatus: "OPEN", wtdStatus: "OPEN", fee: 2e-4, minWtd: 5e-4, memo: 0, txUrl: "https://mempool.space/tx/{txHash}", addrUrl: "https://mempool.space/address/{address}", rpc: "https://bitcoin-mainnet.silent-node.internal:8332" },
-      { assetId: "ast_btc", netId: "btc-lightning", name: "Lightning Network (Instant)", chain: "BITCOIN", curr: "BTC", contract: null, dec: 8, minDep: 5e-5, conf: 1, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1e-5, minWtd: 1e-4, memo: 1, txUrl: "https://1ml.com/tx/{txHash}", addrUrl: "https://1ml.com", rpc: null },
-      // ETH
-      { assetId: "ast_eth", netId: "eth-mainnet", name: "Ethereum Mainnet (ERC-20)", chain: "EVM", curr: "ETH", contract: null, dec: 18, minDep: 5e-3, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 15e-4, minWtd: 0.01, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
-      { assetId: "ast_eth", netId: "eth-arbitrum", name: "Arbitrum One (L2 Low Cost)", chain: "EVM", curr: "ETH", contract: null, dec: 18, minDep: 1e-3, conf: 20, depStatus: "OPEN", wtdStatus: "OPEN", fee: 3e-4, minWtd: 5e-3, memo: 0, txUrl: "https://arbiscan.io/tx/{txHash}", addrUrl: "https://arbiscan.io/address/{address}", rpc: "https://arb1.arbitrum.io/rpc" },
-      // USDT
-      { assetId: "ast_usdt", netId: "usdt-trc20", name: "TRON (TRC-20)", chain: "TRON", curr: "TRX", contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", dec: 6, minDep: 1, conf: 19, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1.5, minWtd: 10, memo: 0, txUrl: "https://tronscan.org/#/transaction/{txHash}", addrUrl: "https://tronscan.org/#/address/{address}", rpc: "https://api.trongrid.io" },
-      { assetId: "ast_usdt", netId: "usdt-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xdac17f958d2ee523a2206206994597c13d831ec7", dec: 6, minDep: 10, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 4.5, minWtd: 25, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
-      { assetId: "ast_usdt", netId: "usdt-arbitrum", name: "Arbitrum One (ERC-20 L2)", chain: "EVM", curr: "ETH", contract: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", dec: 6, minDep: 1, conf: 20, depStatus: "OPEN", wtdStatus: "OPEN", fee: 0.8, minWtd: 5, memo: 0, txUrl: "https://arbiscan.io/tx/{txHash}", addrUrl: "https://arbiscan.io/address/{address}", rpc: "https://arb1.arbitrum.io/rpc" },
-      { assetId: "ast_usdt", netId: "usdt-solana", name: "Solana (SPL)", chain: "SOLANA", curr: "SOL", contract: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", dec: 6, minDep: 1, conf: 32, depStatus: "OPEN", wtdStatus: "OPEN", fee: 1, minWtd: 5, memo: 0, txUrl: "https://solscan.io/tx/{txHash}", addrUrl: "https://solscan.io/account/{address}", rpc: "https://api.mainnet-beta.solana.com" },
-      // SOL
-      { assetId: "ast_sol", netId: "solana-mainnet", name: "Solana Mainnet", chain: "SOLANA", curr: "SOL", contract: null, dec: 9, minDep: 0.05, conf: 32, depStatus: "OPEN", wtdStatus: "OPEN", fee: 5e-3, minWtd: 0.1, memo: 0, txUrl: "https://solscan.io/tx/{txHash}", addrUrl: "https://solscan.io/account/{address}", rpc: "https://api.mainnet-beta.solana.com" },
-      // DNA
-      { assetId: "ast_dna", netId: "dna-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0x8894dB58F6961c0Fe908fF878D32dF88d752B3C0", dec: 2, minDep: 10, conf: 12, depStatus: "OPEN", wtdStatus: "OPEN", fee: 25, minWtd: 50, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: "https://eth-mainnet.alchemyapi.io/v2/demo" },
-      // AURORA
-      { assetId: "ast_aurora", netId: "aurora-erc20", name: "Ethereum (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xaaaa111122223333444455556666777788889999", dec: 3, minDep: 1, conf: 12, depStatus: "OPEN", wtdStatus: "CLOSED", fee: 0.5, minWtd: 5, memo: 0, txUrl: "https://etherscan.io/tx/{txHash}", addrUrl: "https://etherscan.io/address/{address}", rpc: null },
-      // MOCK
-      { assetId: "ast_mock", netId: "mock-erc20", name: "Ethereum Sepolia (ERC-20)", chain: "EVM", curr: "ETH", contract: "0xmock99887766554433221100aabbccddeeff0011", dec: 2, minDep: 5, conf: 6, depStatus: "OPEN", wtdStatus: "CLOSED", fee: 2, minWtd: 10, memo: 0, txUrl: "https://sepolia.etherscan.io/tx/{txHash}", addrUrl: "https://sepolia.etherscan.io/address/{address}", rpc: null }
-    ];
-    for (const n of networksSeed) {
-      dbMgr.execute(
-        `INSERT INTO asset_networks (
-          id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
-          decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
-          withdrawal_fee, min_withdrawal, is_memo_required, explorer_tx_url, explorer_address_url,
-          rpc_endpoint, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          `net_${n.assetId}_${n.netId}`,
-          n.assetId,
-          n.netId,
-          n.name,
-          n.chain,
-          n.curr,
-          n.contract,
-          n.dec,
-          n.minDep,
-          n.conf,
-          n.depStatus,
-          n.wtdStatus,
-          n.fee,
-          n.minWtd,
-          n.memo,
-          n.txUrl,
-          n.addrUrl,
-          n.rpc,
-          now,
-          now
-        ]
-      );
-    }
-  }
-  dbMgr.saveToFile();
+  });
 }
 
 // src/server/auth/authService.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import jwt from "jsonwebtoken";
 
 // src/server/auth/totpService.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 var BASE32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 var TotpService = class {
   /**
    * Generates a secure random Base32 secret for 2FA TOTP setup.
    */
   static generateSecret(length = 20) {
-    const randomBytes = crypto.randomBytes(length);
+    const randomBytes = crypto2.randomBytes(length);
     let secret = "";
     for (let i = 0; i < randomBytes.length; i++) {
       secret += BASE32_CHARS[randomBytes[i] % 32];
@@ -1238,7 +1599,7 @@ var TotpService = class {
     const timeBuffer = Buffer.alloc(8);
     timeBuffer.writeBigInt64BE(BigInt(timeStep));
     const key = this.base32Decode(secret);
-    const hmac = crypto.createHmac("sha1", key);
+    const hmac = crypto2.createHmac("sha1", key);
     hmac.update(timeBuffer);
     const hash = hmac.digest();
     const offset = hash[hash.length - 1] & 15;
@@ -1259,7 +1620,7 @@ var TotpService = class {
     for (let i = -windowTolerance; i <= windowTolerance; i++) {
       const checkTime = now + i * 30 * 1e3;
       const expected = this.generateCode(secret, checkTime);
-      if (crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected))) {
+      if (crypto2.timingSafeEqual(Buffer.from(token), Buffer.from(expected))) {
         return true;
       }
     }
@@ -1277,7 +1638,6 @@ var TotpService = class {
 
 // src/server/auth/authService.ts
 var JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || "silentsmile-access-secret-production-key-9988";
-var JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "silentsmile-refresh-secret-production-key-7766";
 var ACCESS_TOKEN_TTL = 15 * 60;
 var REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 var AuthService = class _AuthService {
@@ -1287,20 +1647,18 @@ var AuthService = class _AuthService {
   constructor(dbMgr) {
     this.dbMgr = dbMgr;
   }
-  // --- Password Cryptography (PBKDF2) ---
   static hashPassword(password) {
-    const salt = crypto2.randomBytes(16).toString("hex");
-    const hash = crypto2.pbkdf2Sync(password, salt, 1e5, 64, "sha512").toString("hex");
+    const salt = crypto3.randomBytes(16).toString("hex");
+    const hash = crypto3.pbkdf2Sync(password, salt, 1e5, 64, "sha512").toString("hex");
     return `${salt}:${hash}`;
   }
   static verifyPassword(password, storedHash) {
     const parts = storedHash.split(":");
     if (parts.length !== 2) return false;
     const [salt, originalHash] = parts;
-    const testHash = crypto2.pbkdf2Sync(password, salt, 1e5, 64, "sha512").toString("hex");
-    return crypto2.timingSafeEqual(Buffer.from(testHash, "hex"), Buffer.from(originalHash, "hex"));
+    const testHash = crypto3.pbkdf2Sync(password, salt, 1e5, 64, "sha512").toString("hex");
+    return crypto3.timingSafeEqual(Buffer.from(testHash, "hex"), Buffer.from(originalHash, "hex"));
   }
-  // --- Anti-Brute-Force Lockout Tracker ---
   static checkLockout(identifier) {
     const now = Date.now();
     const info = _AuthService.failedAttempts.get(identifier);
@@ -1322,7 +1680,7 @@ var AuthService = class _AuthService {
     _AuthService.failedAttempts.delete(identifier);
   }
   // --- Registration ---
-  register(email, password, role = "trader") {
+  async register(email, password, role = "trader") {
     const normalizedEmail = email.toLowerCase().trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       throw new Error("Invalid email address format");
@@ -1330,49 +1688,56 @@ var AuthService = class _AuthService {
     if (!password || password.length < 8) {
       throw new Error("Password must be at least 8 characters long");
     }
-    const existing = this.dbMgr.queryOne("SELECT id FROM users WHERE email = ?", [normalizedEmail]);
+    const existing = await this.dbMgr.queryOne("SELECT id FROM users WHERE email = ?", [
+      normalizedEmail
+    ]);
     if (existing) {
       throw new Error("An account with this email already exists");
     }
-    const userId = `usr_${crypto2.randomBytes(8).toString("hex")}`;
+    const userId = `usr_${crypto3.randomBytes(8).toString("hex")}`;
     const passwordHash = _AuthService.hashPassword(password);
     const now = Date.now();
     const dailyLimit = 5e7;
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      await this.dbMgr.execute(
         `INSERT INTO users (id, email, password_hash, role, status, kyc_level, totp_secret, totp_enabled, daily_withdraw_limit_idr, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'active', 0, NULL, 0, ?, ?, ?)`,
         [userId, normalizedEmail, passwordHash, role, dailyLimit, now, now]
       );
       const assets = ["IDR", "BTC", "ETH", "SOL", "DNA", "USDT"];
       for (const asset of assets) {
-        this.dbMgr.execute(
-          `INSERT OR IGNORE INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-           VALUES (?, ?, ?, 'AVAILABLE', 0, ?)`,
+        await this.dbMgr.execute(
+          `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+           VALUES (?, ?, ?, 'AVAILABLE', 0, ?)
+           ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
           [`acc_${userId}_${asset}_AVAILABLE`, userId, asset, now]
         );
-        this.dbMgr.execute(
-          `INSERT OR IGNORE INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-           VALUES (?, ?, ?, 'LOCKED_ORDER', 0, ?)`,
+        await this.dbMgr.execute(
+          `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+           VALUES (?, ?, ?, 'LOCKED_ORDER', 0, ?)
+           ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
           [`acc_${userId}_${asset}_LOCKED_ORDER`, userId, asset, now]
         );
-        this.dbMgr.execute(
-          `INSERT OR IGNORE INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-           VALUES (?, ?, ?, 'LOCKED_WITHDRAW', 0, ?)`,
+        await this.dbMgr.execute(
+          `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+           VALUES (?, ?, ?, 'LOCKED_WITHDRAW', 0, ?)
+           ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
           [`acc_${userId}_${asset}_LOCKED_WITHDRAW`, userId, asset, now]
         );
       }
     });
-    const user = this.getUserById(userId);
+    const user = await this.getUserById(userId);
     if (!user) throw new Error("User creation failed");
     return user;
   }
   // --- Login with Brute-Force Protection & 2FA ---
-  login(email, password, ipAddress, userAgent, totpCode) {
+  async login(email, password, ipAddress, userAgent, totpCode) {
     const normalizedEmail = email.toLowerCase().trim();
     const lockoutKey = `${normalizedEmail}_${ipAddress}`;
     _AuthService.checkLockout(lockoutKey);
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE email = ?", [normalizedEmail]);
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE email = ?", [
+      normalizedEmail
+    ]);
     if (!user) {
       _AuthService.recordFailedAttempt(lockoutKey);
       throw new Error("Invalid email or password");
@@ -1405,8 +1770,8 @@ var AuthService = class _AuthService {
     _AuthService.clearFailedAttempts(lockoutKey);
     return this.createSessionAndTokens(user, ipAddress, userAgent);
   }
-  // --- Complete 2FA Login with Temporary Token ---
-  complete2FALogin(tempToken, totpCode, ipAddress, userAgent) {
+  // --- Complete 2FA Login ---
+  async complete2FALogin(tempToken, totpCode, ipAddress, userAgent) {
     let payload;
     try {
       payload = jwt.verify(tempToken, JWT_ACCESS_SECRET);
@@ -1416,7 +1781,9 @@ var AuthService = class _AuthService {
     if (payload.stage !== "2FA_PENDING" || !payload.userId) {
       throw new Error("Invalid 2FA authentication token.");
     }
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [payload.userId]);
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [
+      payload.userId
+    ]);
     if (!user || !user.totp_secret || user.totp_enabled !== 1) {
       throw new Error("2FA is not properly configured for this user.");
     }
@@ -1425,18 +1792,17 @@ var AuthService = class _AuthService {
     }
     return this.createSessionAndTokens(user, ipAddress, userAgent);
   }
-  // --- Session & Token Generator ---
-  createSessionAndTokens(user, ipAddress, userAgent) {
-    const sessionId = `ses_${crypto2.randomBytes(12).toString("hex")}`;
-    const rawRefreshToken = crypto2.randomBytes(32).toString("hex");
-    const refreshTokenHash = crypto2.createHash("sha256").update(rawRefreshToken).digest("hex");
+  async createSessionAndTokens(user, ipAddress, userAgent) {
+    const sessionId = `ses_${crypto3.randomBytes(12).toString("hex")}`;
+    const rawRefreshToken = crypto3.randomBytes(32).toString("hex");
+    const refreshTokenHash = crypto3.createHash("sha256").update(rawRefreshToken).digest("hex");
     const now = Date.now();
     const expiresAt = now + REFRESH_TOKEN_TTL_MS;
     let deviceName = "Desktop Browser";
     if (/mobile/i.test(userAgent)) deviceName = "Mobile Device";
     if (/iphone|ipad/i.test(userAgent)) deviceName = "iOS Device";
     if (/android/i.test(userAgent)) deviceName = "Android Device";
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO user_sessions (id, user_id, refresh_token_hash, ip_address, user_agent, device_name, is_revoked, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       [sessionId, user.id, refreshTokenHash, ipAddress, userAgent, deviceName, expiresAt, now]
@@ -1451,7 +1817,10 @@ var AuthService = class _AuthService {
     const accessToken = jwt.sign(tokenPayload, JWT_ACCESS_SECRET, { expiresIn: ACCESS_TOKEN_TTL });
     const refreshToken = `${sessionId}:${rawRefreshToken}`;
     const { password_hash, totp_secret, ...safeUser } = user;
-    const session = this.dbMgr.queryOne("SELECT * FROM user_sessions WHERE id = ?", [sessionId]);
+    const session = await this.dbMgr.queryOne(
+      "SELECT * FROM user_sessions WHERE id = ?",
+      [sessionId]
+    );
     return {
       requires2FA: false,
       accessToken,
@@ -1460,86 +1829,103 @@ var AuthService = class _AuthService {
       session: session || void 0
     };
   }
-  // --- Refresh Token Rotation ---
-  refreshTokens(refreshTokenStr, ipAddress, userAgent) {
+  // --- Refresh Token Rotation (atomic FOR UPDATE lock + persistent reuse revocation) ---
+  async refreshTokens(refreshTokenStr, ipAddress, userAgent) {
     const parts = refreshTokenStr.split(":");
     if (parts.length !== 2) {
       throw new Error("Invalid refresh token format");
     }
     const [sessionId, rawRefreshToken] = parts;
-    const hash = crypto2.createHash("sha256").update(rawRefreshToken).digest("hex");
-    const session = this.dbMgr.queryOne("SELECT * FROM user_sessions WHERE id = ?", [sessionId]);
-    if (!session) {
-      throw new Error("Session not found");
-    }
-    if (session.is_revoked === 1) {
-      throw new Error("Session has been revoked");
-    }
-    if (session.expires_at < Date.now()) {
-      throw new Error("Session expired. Please log in again.");
-    }
-    if (session.refresh_token_hash !== hash) {
-      this.dbMgr.execute("UPDATE user_sessions SET is_revoked = 1 WHERE id = ?", [sessionId]);
+    const hash = crypto3.createHash("sha256").update(rawRefreshToken).digest("hex");
+    let tokenReuseDetected = false;
+    const rotated = await this.dbMgr.runInTransaction(async () => {
+      const session = await this.dbMgr.queryOne(
+        "SELECT * FROM user_sessions WHERE id = ? FOR UPDATE",
+        [sessionId]
+      );
+      if (!session) {
+        throw new Error("Session not found");
+      }
+      if (session.is_revoked === 1) {
+        throw new Error("Session has been revoked");
+      }
+      if (session.expires_at < Date.now()) {
+        throw new Error("Session expired. Please log in again.");
+      }
+      if (session.refresh_token_hash !== hash) {
+        await this.dbMgr.execute("UPDATE user_sessions SET is_revoked = 1 WHERE id = ?", [
+          sessionId
+        ]);
+        tokenReuseDetected = true;
+        return null;
+      }
+      const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [
+        session.user_id
+      ]);
+      if (!user || user.status !== "active") {
+        throw new Error("User account is not active");
+      }
+      const newRawRefreshToken = crypto3.randomBytes(32).toString("hex");
+      const newHash = crypto3.createHash("sha256").update(newRawRefreshToken).digest("hex");
+      const now = Date.now();
+      const newExpiresAt = now + REFRESH_TOKEN_TTL_MS;
+      await this.dbMgr.execute(
+        `UPDATE user_sessions
+         SET refresh_token_hash = ?, ip_address = ?, user_agent = ?, expires_at = ?
+         WHERE id = ?`,
+        [newHash, ipAddress, userAgent, newExpiresAt, sessionId]
+      );
+      const tokenPayload = {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        kycLevel: user.kyc_level,
+        sessionId
+      };
+      const newAccessToken = jwt.sign(tokenPayload, JWT_ACCESS_SECRET, {
+        expiresIn: ACCESS_TOKEN_TTL
+      });
+      const newRefreshToken = `${sessionId}:${newRawRefreshToken}`;
+      return {
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken
+      };
+    });
+    if (tokenReuseDetected || !rotated) {
       throw new Error("Token reuse detected. Session revoked for security.");
     }
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [session.user_id]);
-    if (!user || user.status !== "active") {
-      throw new Error("User account is not active");
-    }
-    const newRawRefreshToken = crypto2.randomBytes(32).toString("hex");
-    const newHash = crypto2.createHash("sha256").update(newRawRefreshToken).digest("hex");
-    const now = Date.now();
-    const newExpiresAt = now + REFRESH_TOKEN_TTL_MS;
-    this.dbMgr.execute(
-      `UPDATE user_sessions
-       SET refresh_token_hash = ?, ip_address = ?, user_agent = ?, expires_at = ?
-       WHERE id = ?`,
-      [newHash, ipAddress, userAgent, newExpiresAt, sessionId]
-    );
-    const tokenPayload = {
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-      kycLevel: user.kyc_level,
-      sessionId
-    };
-    const newAccessToken = jwt.sign(tokenPayload, JWT_ACCESS_SECRET, { expiresIn: ACCESS_TOKEN_TTL });
-    const newRefreshToken = `${sessionId}:${newRawRefreshToken}`;
-    return {
-      accessToken: newAccessToken,
-      refreshToken: newRefreshToken
-    };
+    return rotated;
   }
   // --- Session Management ---
-  listSessions(userId) {
+  async listSessions(userId) {
     return this.dbMgr.query(
       "SELECT id, user_id, ip_address, user_agent, device_name, is_revoked, expires_at, created_at FROM user_sessions WHERE user_id = ? ORDER BY created_at DESC",
       [userId]
     );
   }
-  revokeSession(userId, sessionId) {
-    this.dbMgr.execute(
+  async revokeSession(userId, sessionId) {
+    await this.dbMgr.execute(
       "UPDATE user_sessions SET is_revoked = 1 WHERE id = ? AND user_id = ?",
       [sessionId, userId]
     );
   }
-  revokeAllOtherSessions(userId, currentSessionId) {
-    this.dbMgr.execute(
+  async revokeAllOtherSessions(userId, currentSessionId) {
+    await this.dbMgr.execute(
       "UPDATE user_sessions SET is_revoked = 1 WHERE user_id = ? AND id != ?",
       [userId, currentSessionId]
     );
   }
   // --- 2FA Management ---
-  setup2FA(userId) {
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
+  async setup2FA(userId) {
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
     if (!user) throw new Error("User not found");
     const secret = TotpService.generateSecret();
-    this.dbMgr.execute("UPDATE users SET totp_secret = ? WHERE id = ?", [secret, userId]);
+    await this.dbMgr.execute("UPDATE users SET totp_secret = ? WHERE id = ?", [secret, userId]);
     const otpauthUri = TotpService.getOtpauthUri(secret, user.email);
     return { secret, otpauthUri };
   }
-  enable2FA(userId, code) {
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
+  async enable2FA(userId, code) {
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
     if (!user || !user.totp_secret) {
       throw new Error("Please initiate 2FA setup first");
     }
@@ -1547,11 +1933,14 @@ var AuthService = class _AuthService {
     if (!isValid) {
       throw new Error("Invalid verification code");
     }
-    this.dbMgr.execute("UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?", [Date.now(), userId]);
+    await this.dbMgr.execute("UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?", [
+      Date.now(),
+      userId
+    ]);
     return true;
   }
-  disable2FA(userId, code) {
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
+  async disable2FA(userId, code) {
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
     if (!user || !user.totp_secret || user.totp_enabled === 0) {
       throw new Error("2FA is not enabled");
     }
@@ -1559,20 +1948,25 @@ var AuthService = class _AuthService {
     if (!isValid) {
       throw new Error("Invalid 2FA authentication code");
     }
-    this.dbMgr.execute("UPDATE users SET totp_enabled = 0, totp_secret = NULL, updated_at = ? WHERE id = ?", [Date.now(), userId]);
+    await this.dbMgr.execute(
+      "UPDATE users SET totp_enabled = 0, totp_secret = NULL, updated_at = ? WHERE id = ?",
+      [Date.now(), userId]
+    );
     return true;
   }
-  // --- User Queries ---
-  getUserById(userId) {
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
+  async getUserById(userId) {
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
     if (!user) return null;
     const { password_hash, totp_secret, ...safeUser } = user;
     return safeUser;
   }
-  verifyAccessToken(token) {
+  async verifyAccessToken(token) {
     try {
       const decoded = jwt.verify(token, JWT_ACCESS_SECRET);
-      const session = this.dbMgr.queryOne("SELECT is_revoked, expires_at FROM user_sessions WHERE id = ?", [decoded.sessionId]);
+      const session = await this.dbMgr.queryOne(
+        "SELECT is_revoked, expires_at FROM user_sessions WHERE id = ?",
+        [decoded.sessionId]
+      );
       if (!session || session.is_revoked === 1 || session.expires_at < Date.now()) {
         throw new Error("Session is invalid or has been revoked");
       }
@@ -1584,7 +1978,7 @@ var AuthService = class _AuthService {
 };
 
 // src/server/ledger/ledgerService.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 
 // src/server/ledger/integerMath.ts
 function formatFromIntegerUnits(units, decimals) {
@@ -1636,17 +2030,24 @@ var LedgerService = class {
   /**
    * Retrieves or creates a ledger account record with 0 initial balance
    */
-  getOrCreateAccount(userId, asset, accountType) {
+  async getOrCreateAccount(userId, asset, accountType) {
     const accountId = this.getAccountId(userId, asset, accountType);
-    let account = this.dbMgr.queryOne("SELECT * FROM ledger_accounts WHERE id = ?", [accountId]);
+    let account = await this.dbMgr.queryOne(
+      "SELECT * FROM ledger_accounts WHERE user_id = ? AND asset = ? AND account_type = ?",
+      [userId, asset, accountType]
+    );
     if (!account) {
       const now = Date.now();
-      this.dbMgr.execute(
-        `INSERT OR IGNORE INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-         VALUES (?, ?, ?, ?, 0, ?)`,
+      await this.dbMgr.execute(
+        `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+         VALUES (?, ?, ?, ?, 0, ?)
+         ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
         [accountId, userId, asset, accountType, now]
       );
-      account = this.dbMgr.queryOne("SELECT * FROM ledger_accounts WHERE id = ?", [accountId]);
+      account = await this.dbMgr.queryOne(
+        "SELECT * FROM ledger_accounts WHERE user_id = ? AND asset = ? AND account_type = ?",
+        [userId, asset, accountType]
+      );
       if (!account) {
         throw new Error(`Failed to initialize account: ${accountId}`);
       }
@@ -1656,10 +2057,10 @@ var LedgerService = class {
   /**
    * Get balance overview for a single user and asset
    */
-  getBalance(userId, asset) {
-    const avail = this.getOrCreateAccount(userId, asset, "AVAILABLE").balance;
-    const lockedOrd = this.getOrCreateAccount(userId, asset, "LOCKED_ORDER").balance;
-    const lockedWtd = this.getOrCreateAccount(userId, asset, "LOCKED_WITHDRAW").balance;
+  async getBalance(userId, asset) {
+    const avail = (await this.getOrCreateAccount(userId, asset, "AVAILABLE")).balance;
+    const lockedOrd = (await this.getOrCreateAccount(userId, asset, "LOCKED_ORDER")).balance;
+    const lockedWtd = (await this.getOrCreateAccount(userId, asset, "LOCKED_WITHDRAW")).balance;
     return {
       asset,
       available: avail,
@@ -1671,24 +2072,24 @@ var LedgerService = class {
   /**
    * Get all asset balances for a user
    */
-  getAllBalances(userId) {
+  async getAllBalances(userId) {
     const assets = ["IDR", "BTC", "ETH", "SOL", "DNA", "USDT", "MOCK"];
     const result = {};
     for (const a of assets) {
-      result[a] = this.getBalance(userId, a);
+      result[a] = await this.getBalance(userId, a);
     }
     return result;
   }
   /**
    * Post a double-entry transaction.
-   * If the idempotencyKey has already been used, returns existing transaction without re-executing.
-   * Ensures that entries are posted atomically and balance updates match balance_before/after.
+   * Uses PostgreSQL ACID transaction with deterministic sorted `SELECT ... FOR UPDATE`
+   * row locking and automatic deadlock retry to guarantee linearizable financial invariants.
    */
-  postTransaction(idempotencyKey, category, description, actorId, mutations) {
+  async postTransaction(idempotencyKey, category, description, actorId, mutations) {
     if (mutations.length < 2) {
       throw new Error("Double-entry transaction requires at least 2 entries");
     }
-    const existing = this.dbMgr.queryOne(
+    const existing = await this.dbMgr.queryOne(
       "SELECT * FROM ledger_transactions WHERE idempotency_key = ?",
       [idempotencyKey]
     );
@@ -1707,81 +2108,113 @@ var LedgerService = class {
     }
     for (const [asset, net] of assetNet.entries()) {
       if (net !== 0) {
-        throw new Error(`Unbalanced double-entry ledger transaction for asset ${asset}: net sum is ${net}, expected 0`);
+        throw new Error(
+          `Unbalanced double-entry ledger transaction for asset ${asset}: net sum is ${net}, expected 0`
+        );
       }
     }
-    return this.dbMgr.runInTransaction(() => {
-      const txId = `ltx_${crypto3.randomBytes(8).toString("hex")}`;
-      const now = Date.now();
-      this.dbMgr.execute(
-        `INSERT INTO ledger_transactions (id, idempotency_key, category, description, actor_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [txId, idempotencyKey, category, description, actorId, now]
-      );
-      for (const m of mutations) {
-        const account = this.getOrCreateAccount(m.userId, m.asset, m.accountType);
-        const before = account.balance;
-        const delta = m.entryType === "CREDIT" ? m.amount : -m.amount;
-        const after = before + delta;
-        if (after < 0 && !m.userId.startsWith("sys_")) {
-          throw new Error(
-            `Insufficient balance for account ${account.id}. Available: ${before}, required: ${m.amount}`
-          );
-        }
-        const entryId = `len_${crypto3.randomBytes(8).toString("hex")}`;
-        this.dbMgr.execute(
-          `INSERT INTO ledger_entries (id, transaction_id, account_id, asset, entry_type, amount, balance_before, balance_after, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [entryId, txId, account.id, m.asset, m.entryType, m.amount, before, after, now]
+    return this.dbMgr.runInTransaction(
+      async () => {
+        const txExisting = await this.dbMgr.queryOne(
+          "SELECT * FROM ledger_transactions WHERE idempotency_key = ?",
+          [idempotencyKey]
         );
-        this.dbMgr.execute("UPDATE ledger_accounts SET balance = ? WHERE id = ?", [after, account.id]);
-      }
-      const createdTx = this.dbMgr.queryOne(
-        "SELECT * FROM ledger_transactions WHERE id = ?",
-        [txId]
-      );
-      if (!createdTx) throw new Error("Transaction creation failed");
-      return createdTx;
-    });
+        if (txExisting) {
+          return txExisting;
+        }
+        const now = Date.now();
+        const txId = `ltx_${crypto4.randomBytes(8).toString("hex")}`;
+        await this.dbMgr.execute(
+          `INSERT INTO ledger_transactions (id, idempotency_key, category, description, actor_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [txId, idempotencyKey, category, description, actorId, now]
+        );
+        const uniqueTargets = /* @__PURE__ */ new Map();
+        for (const m of mutations) {
+          const accountId = this.getAccountId(m.userId, m.asset, m.accountType);
+          if (!uniqueTargets.has(accountId)) {
+            uniqueTargets.set(accountId, {
+              accountId,
+              userId: m.userId,
+              asset: m.asset,
+              accountType: m.accountType
+            });
+          }
+        }
+        const sortedTargets = Array.from(uniqueTargets.values()).sort(
+          (a, b) => a.accountId.localeCompare(b.accountId)
+        );
+        const accountBalances = /* @__PURE__ */ new Map();
+        for (const target of sortedTargets) {
+          await this.dbMgr.execute(
+            `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+             VALUES (?, ?, ?, ?, 0, ?)
+             ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
+            [target.accountId, target.userId, target.asset, target.accountType, now]
+          );
+          const lockedRow = await this.dbMgr.queryOne(
+            "SELECT * FROM ledger_accounts WHERE id = ? FOR UPDATE",
+            [target.accountId]
+          );
+          if (!lockedRow) {
+            throw new Error(`Failed to lock ledger account: ${target.accountId}`);
+          }
+          accountBalances.set(target.accountId, Number(lockedRow.balance));
+        }
+        for (const m of mutations) {
+          const accountId = this.getAccountId(m.userId, m.asset, m.accountType);
+          const before = accountBalances.get(accountId) ?? 0;
+          const delta = m.entryType === "CREDIT" ? m.amount : -m.amount;
+          const after = before + delta;
+          if (after < 0 && !m.userId.startsWith("sys_")) {
+            throw new Error(
+              `Insufficient balance for account ${accountId}. Available: ${before}, required: ${m.amount}`
+            );
+          }
+          accountBalances.set(accountId, after);
+          const entryId = `len_${crypto4.randomBytes(8).toString("hex")}`;
+          await this.dbMgr.execute(
+            `INSERT INTO ledger_entries (id, transaction_id, account_id, asset, entry_type, amount, balance_before, balance_after, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [entryId, txId, accountId, m.asset, m.entryType, m.amount, before, after, now]
+          );
+          await this.dbMgr.execute("UPDATE ledger_accounts SET balance = ? WHERE id = ?", [
+            after,
+            accountId
+          ]);
+        }
+        const createdTx = await this.dbMgr.queryOne(
+          "SELECT * FROM ledger_transactions WHERE id = ?",
+          [txId]
+        );
+        if (!createdTx) throw new Error("Transaction creation failed");
+        return createdTx;
+      },
+      { maxRetries: 3 }
+    );
   }
   /**
    * Deposit: external funding into user available balance.
-   * In double-entry:
-   *   sys_treasury: DEBIT (increases treasury obligation/outflow)
-   *   user AVAILABLE: CREDIT (increases user available balance)
    */
-  deposit(userId, asset, amount, idempotencyKey, description = "Deposit") {
-    return this.postTransaction(
-      idempotencyKey,
-      "DEPOSIT",
-      description,
-      userId,
-      [
-        { userId: "sys_treasury", asset, accountType: "AVAILABLE", entryType: "DEBIT", amount },
-        { userId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
-      ]
-    );
+  async deposit(userId, asset, amount, idempotencyKey, description = "Deposit") {
+    return this.postTransaction(idempotencyKey, "DEPOSIT", description, userId, [
+      { userId: "sys_treasury", asset, accountType: "AVAILABLE", entryType: "DEBIT", amount },
+      { userId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
+    ]);
   }
   /**
    * Transfer: balanced double-entry movement between two accounts.
    */
-  transfer(fromUserId, toUserId, asset, amount, idempotencyKey, category = "TRANSFER", description = "Transfer") {
-    return this.postTransaction(
-      idempotencyKey,
-      category,
-      description,
-      fromUserId,
-      [
-        { userId: fromUserId, asset, accountType: "AVAILABLE", entryType: "DEBIT", amount },
-        { userId: toUserId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
-      ]
-    );
+  async transfer(fromUserId, toUserId, asset, amount, idempotencyKey, category = "TRANSFER", description = "Transfer") {
+    return this.postTransaction(idempotencyKey, category, description, fromUserId, [
+      { userId: fromUserId, asset, accountType: "AVAILABLE", entryType: "DEBIT", amount },
+      { userId: toUserId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
+    ]);
   }
   /**
-   * Lock funds when an order is placed:
-   * Transfers from user's AVAILABLE to user's LOCKED_ORDER
+   * Lock funds when an order is placed: AVAILABLE -> LOCKED_ORDER
    */
-  lockOrderFunds(userId, asset, amount, idempotencyKey, orderId) {
+  async lockOrderFunds(userId, asset, amount, idempotencyKey, orderId) {
     return this.postTransaction(
       idempotencyKey,
       "ORDER_LOCK",
@@ -1794,26 +2227,18 @@ var LedgerService = class {
     );
   }
   /**
-   * Unlock funds when an order is cancelled or partially unfulfilled:
-   * Transfers from user's LOCKED_ORDER to user's AVAILABLE
+   * Unlock funds when an order is cancelled or partially unfulfilled: LOCKED_ORDER -> AVAILABLE
    */
-  unlockOrderFunds(userId, asset, amount, idempotencyKey, reason = "Order Cancellation") {
-    return this.postTransaction(
-      idempotencyKey,
-      "ORDER_UNLOCK",
-      reason,
-      userId,
-      [
-        { userId, asset, accountType: "LOCKED_ORDER", entryType: "DEBIT", amount },
-        { userId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
-      ]
-    );
+  async unlockOrderFunds(userId, asset, amount, idempotencyKey, reason = "Order Cancellation") {
+    return this.postTransaction(idempotencyKey, "ORDER_UNLOCK", reason, userId, [
+      { userId, asset, accountType: "LOCKED_ORDER", entryType: "DEBIT", amount },
+      { userId, asset, accountType: "AVAILABLE", entryType: "CREDIT", amount }
+    ]);
   }
   /**
-   * Request withdrawal:
-   * Move from user's AVAILABLE to user's LOCKED_WITHDRAW
+   * Request withdrawal: AVAILABLE -> LOCKED_WITHDRAW
    */
-  lockWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId) {
+  async lockWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId) {
     return this.postTransaction(
       idempotencyKey,
       "WITHDRAW_LOCK",
@@ -1826,10 +2251,9 @@ var LedgerService = class {
     );
   }
   /**
-   * Finalize approved withdrawal:
-   * Deducts from LOCKED_WITHDRAW, transfers fee to sys_fee_vault, and credits sys_treasury.
+   * Finalize approved withdrawal: LOCKED_WITHDRAW -> sys_treasury & sys_fee_vault
    */
-  executeWithdrawal(userId, asset, totalAmount, feeAmount, idempotencyKey, withdrawalId) {
+  async executeWithdrawal(userId, asset, totalAmount, feeAmount, idempotencyKey, withdrawalId) {
     const netPayout = totalAmount - feeAmount;
     if (netPayout < 0) {
       throw new Error("Fee cannot exceed withdrawal amount");
@@ -1856,10 +2280,9 @@ var LedgerService = class {
     );
   }
   /**
-   * Reject / Cancel withdrawal:
-   * Returns funds from LOCKED_WITHDRAW back to AVAILABLE
+   * Reject / Cancel withdrawal: LOCKED_WITHDRAW -> AVAILABLE
    */
-  rejectWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId) {
+  async rejectWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId) {
     return this.postTransaction(
       idempotencyKey,
       "WITHDRAW_REJECT",
@@ -1873,27 +2296,8 @@ var LedgerService = class {
   }
   /**
    * Settle trade execution between Buyer and Seller with Maker/Taker fees.
-   * Multi-legged atomic transaction:
-   *
-   * Quote Asset Movement:
-   *   - Buyer paid `quoteTotal` from LOCKED_ORDER: DEBIT
-   *   - Seller receives `quoteTotal - sellerQuoteFee` into AVAILABLE: CREDIT
-   *   - If buyer pays fee in quote currency (buyerQuoteFee):
-   *       buyer fee CREDIT to sys_fee_vault
-   *   - If seller pays fee in quote currency (sellerQuoteFee):
-   *       seller fee CREDIT to sys_fee_vault
-   *
-   * Base Asset Movement:
-   *   - Seller delivers `amount` from LOCKED_ORDER: DEBIT
-   *   - Buyer receives `amount - buyerBaseFee` into AVAILABLE: CREDIT
-   *   - If buyer fee is taken from base asset: CREDIT to sys_fee_vault
-   *
-   * Standard exchange convention:
-   *   - Buyer receives Base asset, pays Quote asset. Buyer fee is deducted from received Base asset.
-   *   - Seller receives Quote asset, pays Base asset. Seller fee is deducted from received Quote asset.
-   *   Both legs are perfectly balanced with exact integer precision!
    */
-  settleTrade(params) {
+  async settleTrade(params) {
     const {
       pairId,
       baseAsset,
@@ -1909,8 +2313,14 @@ var LedgerService = class {
       takerOrderId,
       idempotencyKey
     } = params;
-    const { netAmount: buyerBaseReceived, feeAmount: buyerBaseFee } = calculateBpsFee(amount, buyerFeeBps);
-    const { netAmount: sellerQuoteReceived, feeAmount: sellerQuoteFee } = calculateBpsFee(quoteTotal, sellerFeeBps);
+    const { netAmount: buyerBaseReceived, feeAmount: buyerBaseFee } = calculateBpsFee(
+      amount,
+      buyerFeeBps
+    );
+    const { netAmount: sellerQuoteReceived, feeAmount: sellerQuoteFee } = calculateBpsFee(
+      quoteTotal,
+      sellerFeeBps
+    );
     const baseMutations = [
       { userId: sellerId, asset: baseAsset, accountType: "LOCKED_ORDER", entryType: "DEBIT", amount },
       { userId: buyerId, asset: baseAsset, accountType: "AVAILABLE", entryType: "CREDIT", amount: buyerBaseReceived }
@@ -1947,58 +2357,52 @@ var LedgerService = class {
     );
   }
   /**
-   * Complete Ledger Audit & Invariance Check:
-   * Verifies that for every transaction:
-   * 1. Sum of DEBITs == Sum of CREDITs per asset
-   * 2. Every account balance equals sum of its entries
-   * 3. System accounts balance equals the net offset of user balances
+   * Complete Ledger Audit & Invariance Check
    */
-  verifyLedgerIntegrity() {
+  async verifyLedgerIntegrity() {
     const errors = [];
-    const transactions = this.dbMgr.query("SELECT * FROM ledger_transactions");
-    for (const tx of transactions) {
-      const entries = this.dbMgr.query(
-        "SELECT * FROM ledger_entries WHERE transaction_id = ?",
-        [tx.id]
+    const txCountRow = await this.dbMgr.queryOne(
+      "SELECT COUNT(*) AS cnt FROM ledger_transactions"
+    );
+    const accCountRow = await this.dbMgr.queryOne(
+      "SELECT COUNT(*) AS cnt FROM ledger_accounts"
+    );
+    const unbalanced = await this.dbMgr.query(
+      `SELECT transaction_id, asset,
+              SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) AS net
+       FROM ledger_entries
+       GROUP BY transaction_id, asset
+       HAVING SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) != 0`
+    );
+    for (const row of unbalanced) {
+      errors.push(
+        `Transaction ${row.transaction_id} is unbalanced for ${row.asset}: net delta ${row.net}`
       );
-      const netPerAsset = /* @__PURE__ */ new Map();
-      for (const e of entries) {
-        const net = (e.entry_type === "CREDIT" ? 1 : -1) * e.amount;
-        netPerAsset.set(e.asset, (netPerAsset.get(e.asset) || 0) + net);
-      }
-      for (const [asset, net] of netPerAsset.entries()) {
-        if (net !== 0) {
-          errors.push(`Transaction ${tx.id} (${tx.idempotency_key}) is unbalanced for ${asset}: net delta ${net}`);
-        }
-      }
     }
-    const accounts = this.dbMgr.query("SELECT * FROM ledger_accounts");
-    for (const acc of accounts) {
-      const entries = this.dbMgr.query(
-        "SELECT entry_type, amount FROM ledger_entries WHERE account_id = ?",
-        [acc.id]
+    const mismatchedAccounts = await this.dbMgr.query(
+      `SELECT a.id, a.balance,
+              COALESCE(SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END), 0) AS computed
+       FROM ledger_accounts a
+       LEFT JOIN ledger_entries e ON e.account_id = a.id
+       GROUP BY a.id, a.balance
+       HAVING a.balance != COALESCE(SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)`
+    );
+    for (const acc of mismatchedAccounts) {
+      errors.push(
+        `Account ${acc.id} balance mismatch: recorded ${acc.balance}, computed from entries ${acc.computed}`
       );
-      let calculatedBalance = 0;
-      for (const e of entries) {
-        calculatedBalance += e.entry_type === "CREDIT" ? e.amount : -e.amount;
-      }
-      if (acc.balance !== calculatedBalance) {
-        errors.push(
-          `Account ${acc.id} balance mismatch: recorded ${acc.balance}, computed from entries ${calculatedBalance}`
-        );
-      }
     }
     return {
       isValid: errors.length === 0,
       errors,
-      transactionCount: transactions.length,
-      accountCount: accounts.length
+      transactionCount: Number(txCountRow?.cnt || 0),
+      accountCount: Number(accCountRow?.cnt || 0)
     };
   }
 };
 
 // src/server/engine/matchingEngine.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 
 // src/server/engine/orderBook.ts
 var OrderBook = class {
@@ -2097,22 +2501,31 @@ var MatchingEngine = class {
   addListener(listener) {
     this.listeners.push(listener);
   }
-  emitEvent(eventType, payload) {
+  async emitEvent(eventType, payload, pendingBroadcasts) {
     const now = Date.now();
     const payloadStr = JSON.stringify(payload);
-    this.dbMgr.execute(
+    const res = await this.dbMgr.execute(
       `INSERT INTO engine_events (pair_id, event_type, payload_json, timestamp)
-       VALUES (?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?)
+       RETURNING seq_id`,
       [this.pairConfig.id, eventType, payloadStr, now]
     );
-    const row = this.dbMgr.queryOne("SELECT last_insert_rowid() as seq_id");
+    const seqId = Number(res.rows[0]?.seq_id || 0);
     const event = {
-      seqId: row?.seq_id || 0,
+      seqId,
       pairId: this.pairConfig.id,
       eventType,
       payload,
       timestamp: now
     };
+    if (pendingBroadcasts) {
+      pendingBroadcasts.push(event);
+    } else {
+      this.dispatchEvent(event);
+    }
+    return event;
+  }
+  dispatchEvent(event) {
     for (const l of this.listeners) {
       try {
         l(event);
@@ -2120,7 +2533,6 @@ var MatchingEngine = class {
         console.error("Error in engine listener:", err);
       }
     }
-    return event;
   }
   /**
    * Enqueues an operation to ensure single-threaded execution per pair
@@ -2154,11 +2566,11 @@ var MatchingEngine = class {
     this.isProcessingQueue = false;
   }
   /**
-   * Replays events or loads active orders on startup for deterministic recovery
+   * Replays active orders from PostgreSQL on startup or rollback recovery
    */
   async recover() {
     this.book.clear();
-    const openOrders = this.dbMgr.query(
+    const openOrders = await this.dbMgr.query(
       `SELECT * FROM orders WHERE pair_id = ? AND status IN ('NEW', 'PARTIALLY_FILLED') ORDER BY created_at ASC`,
       [this.pairConfig.id]
     );
@@ -2167,16 +2579,16 @@ var MatchingEngine = class {
         id: o.id,
         userId: o.user_id,
         side: o.side,
-        price: o.price,
-        amount: o.amount,
-        filledAmount: o.filled_amount,
-        remainingAmount: o.remaining_amount,
-        timestamp: o.created_at
+        price: Number(o.price),
+        amount: Number(o.amount),
+        filledAmount: Number(o.filled_amount),
+        remainingAmount: Number(o.remaining_amount),
+        timestamp: Number(o.created_at)
       });
     }
   }
   /**
-   * Submits a new limit or market order
+   * Submits a new limit or market order inside a PostgreSQL ACID transaction
    */
   async submitOrder(cmd) {
     return this.enqueue(async () => {
@@ -2186,211 +2598,292 @@ var MatchingEngine = class {
       if (cmd.amount < this.pairConfig.minOrderSize) {
         throw new Error(`Order size below minimum allowed size of ${this.pairConfig.minOrderSize}`);
       }
-      const orderId = cmd.orderId || `ord_${crypto4.randomBytes(8).toString("hex")}`;
+      const orderId = cmd.orderId || `ord_${crypto5.randomBytes(8).toString("hex")}`;
       const now = Date.now();
-      if (cmd.side === "BUY") {
-        let lockAmount;
-        if (cmd.orderType === "LIMIT") {
-          if (cmd.price <= 0) throw new Error("Limit order price must be greater than zero");
-          lockAmount = computeTradeTotal(cmd.price, cmd.amount, this.pairConfig.basePrecision);
-        } else {
-          if (this.book.asks.length === 0) {
-            throw new Error("Market order rejected: insufficient order book liquidity on ask side");
-          }
-          let requiredQuote = 0;
-          let remainingToFill = cmd.amount;
-          for (const ask of this.book.asks) {
-            const takeAmount = Math.min(remainingToFill, ask.remainingAmount);
-            requiredQuote += computeTradeTotal(ask.price, takeAmount, this.pairConfig.basePrecision);
-            remainingToFill -= takeAmount;
-            if (remainingToFill <= 0) break;
-          }
-          if (remainingToFill > 0) {
-            throw new Error("Market order rejected: insufficient depth to fill order");
-          }
-          lockAmount = Math.floor(requiredQuote * 1.05);
-        }
-        this.ledger.lockOrderFunds(
-          cmd.userId,
-          this.pairConfig.quoteAsset,
-          lockAmount,
-          `lock_${orderId}`,
-          orderId
+      const pendingBroadcasts = [];
+      try {
+        const result = await this.dbMgr.runInTransaction(
+          async () => {
+            if (cmd.side === "BUY") {
+              let lockAmount;
+              if (cmd.orderType === "LIMIT") {
+                if (cmd.price <= 0) throw new Error("Limit order price must be greater than zero");
+                lockAmount = computeTradeTotal(cmd.price, cmd.amount, this.pairConfig.basePrecision);
+              } else {
+                if (this.book.asks.length === 0) {
+                  throw new Error("Market order rejected: insufficient order book liquidity on ask side");
+                }
+                let requiredQuote = 0;
+                let remainingToFill = cmd.amount;
+                for (const ask of this.book.asks) {
+                  const takeAmount = Math.min(remainingToFill, ask.remainingAmount);
+                  requiredQuote += computeTradeTotal(ask.price, takeAmount, this.pairConfig.basePrecision);
+                  remainingToFill -= takeAmount;
+                  if (remainingToFill <= 0) break;
+                }
+                if (remainingToFill > 0) {
+                  throw new Error("Market order rejected: insufficient depth to fill order");
+                }
+                lockAmount = Math.floor(requiredQuote * 1.05);
+              }
+              await this.ledger.lockOrderFunds(
+                cmd.userId,
+                this.pairConfig.quoteAsset,
+                lockAmount,
+                `lock_${orderId}`,
+                orderId
+              );
+            } else {
+              await this.ledger.lockOrderFunds(
+                cmd.userId,
+                this.pairConfig.baseAsset,
+                cmd.amount,
+                `lock_${orderId}`,
+                orderId
+              );
+            }
+            await this.dbMgr.execute(
+              `INSERT INTO orders (id, client_order_id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'NEW', ?, ?)`,
+              [
+                orderId,
+                cmd.clientOrderId || null,
+                cmd.userId,
+                this.pairConfig.id,
+                cmd.side,
+                cmd.orderType,
+                cmd.price,
+                cmd.amount,
+                cmd.amount,
+                now,
+                now
+              ]
+            );
+            await this.emitEvent(
+              "ORDER_ACCEPTED",
+              {
+                orderId,
+                userId: cmd.userId,
+                side: cmd.side,
+                orderType: cmd.orderType,
+                price: cmd.price,
+                amount: cmd.amount,
+                timestamp: now
+              },
+              pendingBroadcasts
+            );
+            const fills = [];
+            let remainingAmount = cmd.amount;
+            if (cmd.side === "BUY") {
+              while (remainingAmount > 0 && this.book.asks.length > 0) {
+                const bestAsk = this.book.asks[0];
+                if (cmd.orderType === "LIMIT" && bestAsk.price > cmd.price) {
+                  break;
+                }
+                if (bestAsk.userId === cmd.userId) {
+                  await this.internalCancelOrder(
+                    bestAsk.id,
+                    "SELF_TRADE_PREVENTION",
+                    pendingBroadcasts
+                  );
+                  continue;
+                }
+                const fillAmount = Math.min(remainingAmount, bestAsk.remainingAmount);
+                const matchPrice = bestAsk.price;
+                const quoteTotal = computeTradeTotal(
+                  matchPrice,
+                  fillAmount,
+                  this.pairConfig.basePrecision
+                );
+                const trade = await this.executeTradeMatch(
+                  {
+                    makerOrder: bestAsk,
+                    takerOrderId: orderId,
+                    takerUserId: cmd.userId,
+                    takerSide: "BUY",
+                    matchPrice,
+                    matchAmount: fillAmount,
+                    quoteTotal
+                  },
+                  pendingBroadcasts
+                );
+                fills.push(trade);
+                remainingAmount -= fillAmount;
+                bestAsk.remainingAmount -= fillAmount;
+                bestAsk.filledAmount += fillAmount;
+                if (bestAsk.remainingAmount === 0) {
+                  this.book.cancelOrder(bestAsk.id);
+                  await this.updateOrderStatus(bestAsk.id, "FILLED", bestAsk.filledAmount, 0);
+                } else {
+                  await this.updateOrderStatus(
+                    bestAsk.id,
+                    "PARTIALLY_FILLED",
+                    bestAsk.filledAmount,
+                    bestAsk.remainingAmount
+                  );
+                }
+              }
+            } else {
+              while (remainingAmount > 0 && this.book.bids.length > 0) {
+                const bestBid = this.book.bids[0];
+                if (cmd.orderType === "LIMIT" && bestBid.price < cmd.price) {
+                  break;
+                }
+                if (bestBid.userId === cmd.userId) {
+                  await this.internalCancelOrder(
+                    bestBid.id,
+                    "SELF_TRADE_PREVENTION",
+                    pendingBroadcasts
+                  );
+                  continue;
+                }
+                const fillAmount = Math.min(remainingAmount, bestBid.remainingAmount);
+                const matchPrice = bestBid.price;
+                const quoteTotal = computeTradeTotal(
+                  matchPrice,
+                  fillAmount,
+                  this.pairConfig.basePrecision
+                );
+                const trade = await this.executeTradeMatch(
+                  {
+                    makerOrder: bestBid,
+                    takerOrderId: orderId,
+                    takerUserId: cmd.userId,
+                    takerSide: "SELL",
+                    matchPrice,
+                    matchAmount: fillAmount,
+                    quoteTotal
+                  },
+                  pendingBroadcasts
+                );
+                fills.push(trade);
+                remainingAmount -= fillAmount;
+                bestBid.remainingAmount -= fillAmount;
+                bestBid.filledAmount += fillAmount;
+                if (bestBid.remainingAmount === 0) {
+                  this.book.cancelOrder(bestBid.id);
+                  await this.updateOrderStatus(bestBid.id, "FILLED", bestBid.filledAmount, 0);
+                } else {
+                  await this.updateOrderStatus(
+                    bestBid.id,
+                    "PARTIALLY_FILLED",
+                    bestBid.filledAmount,
+                    bestBid.remainingAmount
+                  );
+                }
+              }
+            }
+            const filledAmount = cmd.amount - remainingAmount;
+            let finalStatus = "NEW";
+            if (remainingAmount === 0) {
+              finalStatus = "FILLED";
+              await this.updateOrderStatus(orderId, "FILLED", filledAmount, 0);
+            } else if (filledAmount > 0) {
+              if (cmd.orderType === "LIMIT") {
+                finalStatus = "PARTIALLY_FILLED";
+                await this.updateOrderStatus(
+                  orderId,
+                  "PARTIALLY_FILLED",
+                  filledAmount,
+                  remainingAmount
+                );
+                this.book.addLimitOrder({
+                  id: orderId,
+                  userId: cmd.userId,
+                  side: cmd.side,
+                  price: cmd.price,
+                  amount: cmd.amount,
+                  filledAmount,
+                  remainingAmount,
+                  timestamp: now
+                });
+              } else {
+                finalStatus = "CANCELLED";
+                await this.updateOrderStatus(orderId, "CANCELLED", filledAmount, remainingAmount);
+              }
+            } else {
+              if (cmd.orderType === "LIMIT") {
+                finalStatus = "NEW";
+                this.book.addLimitOrder({
+                  id: orderId,
+                  userId: cmd.userId,
+                  side: cmd.side,
+                  price: cmd.price,
+                  amount: cmd.amount,
+                  filledAmount: 0,
+                  remainingAmount: cmd.amount,
+                  timestamp: now
+                });
+              } else {
+                finalStatus = "CANCELLED";
+                await this.updateOrderStatus(orderId, "CANCELLED", 0, cmd.amount);
+              }
+            }
+            return { orderId, fills, status: finalStatus };
+          },
+          { maxRetries: 0 }
         );
-      } else {
-        this.ledger.lockOrderFunds(
-          cmd.userId,
-          this.pairConfig.baseAsset,
-          cmd.amount,
-          `lock_${orderId}`,
-          orderId
-        );
+        for (const evt of pendingBroadcasts) {
+          this.dispatchEvent(evt);
+        }
+        return result;
+      } catch (err) {
+        await this.recover().catch(() => {
+        });
+        throw err;
       }
-      this.dbMgr.execute(
-        `INSERT INTO orders (id, client_order_id, user_id, pair_id, side, order_type, price, amount, filled_amount, remaining_amount, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'NEW', ?, ?)`,
-        [
-          orderId,
-          cmd.clientOrderId || null,
-          cmd.userId,
-          this.pairConfig.id,
-          cmd.side,
-          cmd.orderType,
-          cmd.price,
-          cmd.amount,
-          cmd.amount,
-          now,
-          now
-        ]
-      );
-      this.emitEvent("ORDER_ACCEPTED", {
-        orderId,
-        userId: cmd.userId,
-        side: cmd.side,
-        orderType: cmd.orderType,
-        price: cmd.price,
-        amount: cmd.amount,
-        timestamp: now
-      });
-      const fills = [];
-      let remainingAmount = cmd.amount;
-      if (cmd.side === "BUY") {
-        while (remainingAmount > 0 && this.book.asks.length > 0) {
-          const bestAsk = this.book.asks[0];
-          if (cmd.orderType === "LIMIT" && bestAsk.price > cmd.price) {
-            break;
-          }
-          if (bestAsk.userId === cmd.userId) {
-            this.internalCancelOrder(bestAsk.id, "SELF_TRADE_PREVENTION");
-            continue;
-          }
-          const fillAmount = Math.min(remainingAmount, bestAsk.remainingAmount);
-          const matchPrice = bestAsk.price;
-          const quoteTotal = computeTradeTotal(matchPrice, fillAmount, this.pairConfig.basePrecision);
-          const trade = this.executeTradeMatch({
-            makerOrder: bestAsk,
-            takerOrderId: orderId,
-            takerUserId: cmd.userId,
-            takerSide: "BUY",
-            matchPrice,
-            matchAmount: fillAmount,
-            quoteTotal
-          });
-          fills.push(trade);
-          remainingAmount -= fillAmount;
-          bestAsk.remainingAmount -= fillAmount;
-          bestAsk.filledAmount += fillAmount;
-          if (bestAsk.remainingAmount === 0) {
-            this.book.cancelOrder(bestAsk.id);
-            this.updateOrderStatus(bestAsk.id, "FILLED", bestAsk.filledAmount, 0);
-          } else {
-            this.updateOrderStatus(bestAsk.id, "PARTIALLY_FILLED", bestAsk.filledAmount, bestAsk.remainingAmount);
-          }
-        }
-      } else {
-        while (remainingAmount > 0 && this.book.bids.length > 0) {
-          const bestBid = this.book.bids[0];
-          if (cmd.orderType === "LIMIT" && bestBid.price < cmd.price) {
-            break;
-          }
-          if (bestBid.userId === cmd.userId) {
-            this.internalCancelOrder(bestBid.id, "SELF_TRADE_PREVENTION");
-            continue;
-          }
-          const fillAmount = Math.min(remainingAmount, bestBid.remainingAmount);
-          const matchPrice = bestBid.price;
-          const quoteTotal = computeTradeTotal(matchPrice, fillAmount, this.pairConfig.basePrecision);
-          const trade = this.executeTradeMatch({
-            makerOrder: bestBid,
-            takerOrderId: orderId,
-            takerUserId: cmd.userId,
-            takerSide: "SELL",
-            matchPrice,
-            matchAmount: fillAmount,
-            quoteTotal
-          });
-          fills.push(trade);
-          remainingAmount -= fillAmount;
-          bestBid.remainingAmount -= fillAmount;
-          bestBid.filledAmount += fillAmount;
-          if (bestBid.remainingAmount === 0) {
-            this.book.cancelOrder(bestBid.id);
-            this.updateOrderStatus(bestBid.id, "FILLED", bestBid.filledAmount, 0);
-          } else {
-            this.updateOrderStatus(bestBid.id, "PARTIALLY_FILLED", bestBid.filledAmount, bestBid.remainingAmount);
-          }
-        }
-      }
-      const filledAmount = cmd.amount - remainingAmount;
-      let finalStatus = "NEW";
-      if (remainingAmount === 0) {
-        finalStatus = "FILLED";
-        this.updateOrderStatus(orderId, "FILLED", filledAmount, 0);
-      } else if (filledAmount > 0) {
-        if (cmd.orderType === "LIMIT") {
-          finalStatus = "PARTIALLY_FILLED";
-          this.updateOrderStatus(orderId, "PARTIALLY_FILLED", filledAmount, remainingAmount);
-          this.book.addLimitOrder({
-            id: orderId,
-            userId: cmd.userId,
-            side: cmd.side,
-            price: cmd.price,
-            amount: cmd.amount,
-            filledAmount,
-            remainingAmount,
-            timestamp: now
-          });
-        } else {
-          finalStatus = "CANCELLED";
-          this.updateOrderStatus(orderId, "CANCELLED", filledAmount, remainingAmount);
-        }
-      } else {
-        if (cmd.orderType === "LIMIT") {
-          finalStatus = "NEW";
-          this.book.addLimitOrder({
-            id: orderId,
-            userId: cmd.userId,
-            side: cmd.side,
-            price: cmd.price,
-            amount: cmd.amount,
-            filledAmount: 0,
-            remainingAmount: cmd.amount,
-            timestamp: now
-          });
-        } else {
-          finalStatus = "CANCELLED";
-          this.updateOrderStatus(orderId, "CANCELLED", 0, cmd.amount);
-        }
-      }
-      return { orderId, fills, status: finalStatus };
     });
   }
   /**
-   * Cancel an existing order
+   * Cancel an existing order atomically
    */
   async cancelOrder(orderId, userId) {
     return this.enqueue(async () => {
-      const order = this.dbMgr.queryOne("SELECT * FROM orders WHERE id = ?", [orderId]);
-      if (!order) throw new Error("Order not found");
-      if (order.user_id !== userId && userId !== "admin") {
-        throw new Error("Unauthorized to cancel this order");
+      const pendingBroadcasts = [];
+      try {
+        await this.dbMgr.runInTransaction(
+          async () => {
+            const order = await this.dbMgr.queryOne(
+              "SELECT * FROM orders WHERE id = ? FOR UPDATE",
+              [orderId]
+            );
+            if (!order) throw new Error("Order not found");
+            if (order.user_id !== userId && userId !== "admin") {
+              throw new Error("Unauthorized to cancel this order");
+            }
+            if (["FILLED", "CANCELLED", "REJECTED"].includes(order.status)) {
+              throw new Error(`Order cannot be cancelled in status ${order.status}`);
+            }
+            await this.internalCancelOrder(orderId, "USER_REQUEST", pendingBroadcasts);
+          },
+          { maxRetries: 0 }
+        );
+        for (const evt of pendingBroadcasts) {
+          this.dispatchEvent(evt);
+        }
+        return true;
+      } catch (err) {
+        await this.recover().catch(() => {
+        });
+        throw err;
       }
-      if (["FILLED", "CANCELLED", "REJECTED"].includes(order.status)) {
-        throw new Error(`Order cannot be cancelled in status ${order.status}`);
-      }
-      this.internalCancelOrder(orderId, "USER_REQUEST");
-      return true;
     });
   }
-  internalCancelOrder(orderId, reason) {
+  async internalCancelOrder(orderId, reason, pendingBroadcasts) {
     const bookOrder = this.book.cancelOrder(orderId);
-    const order = this.dbMgr.queryOne("SELECT * FROM orders WHERE id = ?", [orderId]);
+    const order = await this.dbMgr.queryOne("SELECT * FROM orders WHERE id = ? FOR UPDATE", [
+      orderId
+    ]);
     if (!order) return;
-    const remaining = bookOrder ? bookOrder.remainingAmount : order.remaining_amount;
+    const remaining = bookOrder ? bookOrder.remainingAmount : Number(order.remaining_amount);
     if (remaining > 0) {
       if (order.side === "BUY") {
-        const unlockQuote = computeTradeTotal(order.price, remaining, this.pairConfig.basePrecision);
-        this.ledger.unlockOrderFunds(
+        const unlockQuote = computeTradeTotal(
+          Number(order.price),
+          remaining,
+          this.pairConfig.basePrecision
+        );
+        await this.ledger.unlockOrderFunds(
           order.user_id,
           this.pairConfig.quoteAsset,
           unlockQuote,
@@ -2398,7 +2891,7 @@ var MatchingEngine = class {
           reason
         );
       } else {
-        this.ledger.unlockOrderFunds(
+        await this.ledger.unlockOrderFunds(
           order.user_id,
           this.pairConfig.baseAsset,
           remaining,
@@ -2407,16 +2900,20 @@ var MatchingEngine = class {
         );
       }
     }
-    this.updateOrderStatus(orderId, "CANCELLED", order.filled_amount, remaining);
-    this.emitEvent("ORDER_CANCELLED", { orderId, reason, remainingAmount: remaining });
+    await this.updateOrderStatus(orderId, "CANCELLED", Number(order.filled_amount), remaining);
+    await this.emitEvent(
+      "ORDER_CANCELLED",
+      { orderId, reason, remainingAmount: remaining },
+      pendingBroadcasts
+    );
   }
-  executeTradeMatch(params) {
-    const tradeId = `trd_${crypto4.randomBytes(8).toString("hex")}`;
+  async executeTradeMatch(params, pendingBroadcasts) {
+    const tradeId = `trd_${crypto5.randomBytes(8).toString("hex")}`;
     const now = Date.now();
     const isBuyerTaker = params.takerSide === "BUY";
     const buyerId = isBuyerTaker ? params.takerUserId : params.makerOrder.userId;
     const sellerId = isBuyerTaker ? params.makerOrder.userId : params.takerUserId;
-    this.ledger.settleTrade({
+    await this.ledger.settleTrade({
       pairId: this.pairConfig.id,
       baseAsset: this.pairConfig.baseAsset,
       quoteAsset: this.pairConfig.quoteAsset,
@@ -2434,7 +2931,7 @@ var MatchingEngine = class {
     });
     const makerFee = isBuyerTaker ? calculateBpsFee(params.quoteTotal, this.pairConfig.makerFeeBps).feeAmount : calculateBpsFee(params.matchAmount, this.pairConfig.makerFeeBps).feeAmount;
     const takerFee = isBuyerTaker ? calculateBpsFee(params.matchAmount, this.pairConfig.takerFeeBps).feeAmount : calculateBpsFee(params.quoteTotal, this.pairConfig.takerFeeBps).feeAmount;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -2468,11 +2965,11 @@ var MatchingEngine = class {
       takerFee,
       timestamp: now
     };
-    this.emitEvent("TRADE_EXECUTED", trade);
+    await this.emitEvent("TRADE_EXECUTED", trade, pendingBroadcasts);
     return trade;
   }
-  updateOrderStatus(orderId, status, filled, remaining) {
-    this.dbMgr.execute(
+  async updateOrderStatus(orderId, status, filled, remaining) {
+    await this.dbMgr.execute(
       `UPDATE orders SET status = ?, filled_amount = ?, remaining_amount = ?, updated_at = ? WHERE id = ?`,
       [status, filled, remaining, Date.now(), orderId]
     );
@@ -2734,10 +3231,14 @@ var EngineManager = class _EngineManager {
     }
     if (this.broadcastHandler) {
       this.broadcastHandler(`trade:${trade.pairId}`, trade);
-      this.broadcastHandler(`ticker:${trade.pairId}`, this.getTicker(trade.pairId));
       if (engine) {
         this.broadcastHandler(`depth:${trade.pairId}`, engine.getDepth(25));
       }
+      const handler = this.broadcastHandler;
+      void this.getTicker(trade.pairId).then((ticker) => {
+        handler(`ticker:${trade.pairId}`, ticker);
+      }).catch(() => {
+      });
       if (formattedByInterval) {
         for (const interval of KLINE_INTERVALS) {
           this.broadcastHandler(`kline:${trade.pairId}:${interval}`, {
@@ -2755,18 +3256,18 @@ var EngineManager = class _EngineManager {
     return formattedByInterval;
   }
   async initialize() {
-    const pairs = this.dbMgr.query("SELECT * FROM market_pairs");
+    const pairs = await this.dbMgr.query("SELECT * FROM market_pairs");
     for (const p of pairs) {
       const config = {
         id: p.id,
         baseAsset: p.base_asset,
         quoteAsset: p.quote_asset,
-        basePrecision: p.base_precision,
-        quotePrecision: p.quote_precision,
-        minOrderSize: p.min_order_size,
-        makerFeeBps: p.maker_fee_bps,
-        takerFeeBps: p.taker_fee_bps,
-        isActive: p.is_active,
+        basePrecision: Number(p.base_precision),
+        quotePrecision: Number(p.quote_precision),
+        minOrderSize: Number(p.min_order_size),
+        makerFeeBps: Number(p.maker_fee_bps),
+        takerFeeBps: Number(p.taker_fee_bps),
+        isActive: Number(p.is_active),
         tradingStatus: p.trading_status || "OPEN"
       };
       const engine = new MatchingEngine(config, this.dbMgr, this.ledger);
@@ -2775,7 +3276,7 @@ var EngineManager = class _EngineManager {
       this.engines.set(config.id, engine);
       this.pairConfigs.set(config.id, config);
     }
-    const recentTrades = this.dbMgr.query(
+    const recentTrades = await this.dbMgr.query(
       "SELECT id, pair_id, price, amount, total, timestamp FROM trades ORDER BY timestamp ASC LIMIT 10000"
     );
     this.klineAggregator.seedFromTrades(recentTrades);
@@ -2790,7 +3291,7 @@ var EngineManager = class _EngineManager {
         const nextStatus = pairInput.tradingStatus === "HALTED" ? "HALTED" : pairInput.tradingStatus ? "OPEN" : existingCfg.tradingStatus;
         existingCfg.isActive = nextActive;
         existingCfg.tradingStatus = nextStatus;
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE market_pairs SET is_active = ?, trading_status = ? WHERE id = ?",
           [nextActive, nextStatus, existingCfg.id]
         );
@@ -2807,9 +3308,10 @@ var EngineManager = class _EngineManager {
     const takerFeeBps = Number.isFinite(Number(pairInput.takerFeeBps)) ? Number(pairInput.takerFeeBps) : 15;
     const isActive = pairInput.isActive === false || pairInput.isActive === 0 ? 0 : 1;
     const tradingStatus = pairInput.tradingStatus === "HALTED" ? "HALTED" : "OPEN";
-    this.dbMgr.execute(
-      `INSERT OR IGNORE INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await this.dbMgr.execute(
+      `INSERT INTO market_pairs (id, base_asset, quote_asset, base_precision, quote_precision, min_order_size, maker_fee_bps, taker_fee_bps, is_active, trading_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         normalizedId,
         baseAsset,
@@ -2842,17 +3344,18 @@ var EngineManager = class _EngineManager {
     this.pairConfigs.set(config.id, config);
     return config;
   }
-  /**
-   * Persists a real executed matching-engine trade (in human price/amount units) into SQLite `trades`,
-   * aggregates it across all Kline intervals using exact integer/BigInt arithmetic, and broadcasts via WS.
-   */
   async recordExecutedTrade(input) {
     const cfg = await this.ensurePairRegistered({
       id: input.pairId,
       ...input.pairMeta || {}
     });
-    const tradeId = String(input.id || `trd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-    const existingRow = this.dbMgr.queryOne("SELECT id FROM trades WHERE id = ?", [tradeId]);
+    const tradeId = String(
+      input.id || `trd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    );
+    const existingRow = await this.dbMgr.queryOne(
+      "SELECT id FROM trades WHERE id = ?",
+      [tradeId]
+    );
     if (existingRow) {
       return {
         recorded: false,
@@ -2880,9 +3383,10 @@ var EngineManager = class _EngineManager {
     const takerUserId = String(input.takerUserId || "usr_trader_01");
     const makerFee = Math.max(0, Math.round(Number(input.makerFee || 0) * quoteScale));
     const takerFee = Math.max(0, Math.round(Number(input.takerFee || 0) * quoteScale));
-    this.dbMgr.execute(
-      `INSERT OR IGNORE INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await this.dbMgr.execute(
+      `INSERT INTO trades (id, pair_id, price, amount, total, side, maker_order_id, taker_order_id, maker_user_id, taker_user_id, maker_fee, taker_fee, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         tradeId,
         cfg.id,
@@ -2963,7 +3467,7 @@ var EngineManager = class _EngineManager {
     const engine = this.getEngine(pairId);
     return engine.getDepth(levels);
   }
-  getRecentTrades(pairId, limit = 50) {
+  async getRecentTrades(pairId, limit = 50) {
     const resolved = this.resolvePairId(pairId) || pairId;
     return this.dbMgr.query(
       "SELECT * FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT ?",
@@ -2974,11 +3478,7 @@ var EngineManager = class _EngineManager {
     const resolved = this.resolvePairId(pairId) || pairId;
     return this.klineAggregator.getCandles(resolved, interval, limit);
   }
-  /**
-   * Returns precision-formatted OHLCV candles in Unix seconds directly from SQLite trades
-   * with full historical range pagination (from/to/countBack/limit) and zero floating-point math.
-   */
-  getFormattedCandles(pairId, interval = "1m", options = {}) {
+  async getFormattedCandles(pairId, interval = "1m", options = {}) {
     const cfg = this.getPairConfig(pairId);
     const resolvedId = cfg.id;
     const stepSec = INTERVAL_SECONDS[interval];
@@ -2986,7 +3486,7 @@ var EngineManager = class _EngineManager {
     if (options.fromSec !== void 0 || options.toSec !== void 0) {
       const fromBucketSec = options.fromSec !== void 0 ? Math.floor(options.fromSec / stepSec) * stepSec : 0;
       const toBucketEndSec = options.toSec !== void 0 ? Math.floor(options.toSec / stepSec) * stepSec + stepSec - 1 : Math.floor(Date.now() / 1e3) + stepSec;
-      const rows = this.dbMgr.query(
+      const rows = await this.dbMgr.query(
         `SELECT id, pair_id, price, amount, total, timestamp
          FROM trades
          WHERE pair_id = ? AND timestamp >= ? AND timestamp <= ?
@@ -3010,12 +3510,12 @@ var EngineManager = class _EngineManager {
       }
       let nextTime;
       if (formatted.length === 0 && options.fromSec !== void 0) {
-        const olderTrade = this.dbMgr.queryOne(
+        const olderTrade = await this.dbMgr.queryOne(
           "SELECT timestamp FROM trades WHERE pair_id = ? AND timestamp < ? ORDER BY timestamp DESC LIMIT 1",
           [resolvedId, fromBucketSec * 1e3]
         );
         if (olderTrade) {
-          nextTime = KlineAggregator.getBucketSec(olderTrade.timestamp, interval);
+          nextTime = KlineAggregator.getBucketSec(Number(olderTrade.timestamp), interval);
         }
       }
       return {
@@ -3030,7 +3530,7 @@ var EngineManager = class _EngineManager {
     }
     let rawBars = this.klineAggregator.getCandlesRange(resolvedId, interval, options);
     if (rawBars.length === 0) {
-      const dbRows = this.dbMgr.query(
+      const dbRows = await this.dbMgr.query(
         "SELECT id, pair_id, price, amount, total, timestamp FROM trades WHERE pair_id = ? ORDER BY timestamp ASC LIMIT 5000",
         [resolvedId]
       );
@@ -3051,18 +3551,18 @@ var EngineManager = class _EngineManager {
       noData: candles.length === 0
     };
   }
-  getTicker(pairId) {
+  async getTicker(pairId) {
     const now = Date.now();
     const dayAgo = now - 24 * 60 * 60 * 1e3;
-    const trades24h = this.dbMgr.query(
+    const trades24h = await this.dbMgr.query(
       "SELECT price, amount, total FROM trades WHERE pair_id = ? AND timestamp >= ? ORDER BY timestamp ASC",
       [pairId, dayAgo]
     );
-    const latestTrade = this.dbMgr.queryOne(
+    const latestTrade = await this.dbMgr.queryOne(
       "SELECT price FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT 1",
       [pairId]
     );
-    const lastPrice = latestTrade ? latestTrade.price : 0;
+    const lastPrice = latestTrade ? Number(latestTrade.price) : 0;
     if (trades24h.length === 0) {
       return {
         pairId,
@@ -3076,16 +3576,17 @@ var EngineManager = class _EngineManager {
         timestamp: now
       };
     }
-    const firstPrice = trades24h[0].price;
+    const firstPrice = Number(trades24h[0].price);
     let high = -Infinity;
     let low = Infinity;
     let volume = 0;
     let quoteVolume = 0;
     for (const t of trades24h) {
-      if (t.price > high) high = t.price;
-      if (t.price < low) low = t.price;
-      volume += t.amount;
-      quoteVolume += t.total;
+      const p = Number(t.price);
+      if (p > high) high = p;
+      if (p < low) low = p;
+      volume += Number(t.amount);
+      quoteVolume += Number(t.total);
     }
     const change = lastPrice - firstPrice;
     const changePct = firstPrice > 0 ? change / firstPrice * 100 : 0;
@@ -3101,40 +3602,39 @@ var EngineManager = class _EngineManager {
       timestamp: now
     };
   }
-  getAllTickers() {
+  async getAllTickers() {
     const tickers = [];
     for (const pairId of this.engines.keys()) {
-      tickers.push(this.getTicker(pairId));
+      tickers.push(await this.getTicker(pairId));
     }
     return tickers;
   }
-  setTradingStatus(pairId, status) {
+  async setTradingStatus(pairId, status) {
     const engine = this.getEngine(pairId);
     engine.pairConfig.tradingStatus = status;
-    this.dbMgr.execute("UPDATE market_pairs SET trading_status = ? WHERE id = ?", [status, pairId]);
+    await this.dbMgr.execute("UPDATE market_pairs SET trading_status = ? WHERE id = ?", [
+      status,
+      pairId
+    ]);
   }
-  updateFees(pairId, makerBps, takerBps) {
+  async updateFees(pairId, makerBps, takerBps) {
     const engine = this.getEngine(pairId);
     engine.pairConfig.makerFeeBps = makerBps;
     engine.pairConfig.takerFeeBps = takerBps;
-    this.dbMgr.execute("UPDATE market_pairs SET maker_fee_bps = ?, taker_fee_bps = ? WHERE id = ?", [
-      makerBps,
-      takerBps,
-      pairId
-    ]);
+    await this.dbMgr.execute(
+      "UPDATE market_pairs SET maker_fee_bps = ?, taker_fee_bps = ? WHERE id = ?",
+      [makerBps, takerBps, pairId]
+    );
   }
 };
 
 // src/server/kyc/kycService.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 var KycService = class {
   constructor(dbMgr) {
     this.dbMgr = dbMgr;
   }
-  /**
-   * Submit new KYC verification application
-   */
-  submitApplication(params) {
+  async submitApplication(params) {
     const { userId, fullName, idNumber, idCardUrl, selfieUrl } = params;
     if (!fullName || fullName.trim().length < 3) {
       throw new Error("Full name matching government ID is required");
@@ -3142,76 +3642,72 @@ var KycService = class {
     if (!idNumber || idNumber.trim().length < 8) {
       throw new Error("Valid NIK / National ID number is required");
     }
-    const existingPending = this.dbMgr.queryOne(
+    const existingPending = await this.dbMgr.queryOne(
       `SELECT * FROM kyc_applications WHERE user_id = ? AND status = 'pending'`,
       [userId]
     );
     if (existingPending) {
       throw new Error("You already have a pending KYC application under review");
     }
-    const appId = `kyc_${crypto5.randomBytes(8).toString("hex")}`;
-    const vendorRef = `sumsub_applicant_${crypto5.randomBytes(6).toString("hex")}`;
+    const appId = `kyc_${crypto6.randomBytes(8).toString("hex")}`;
+    const vendorRef = `sumsub_applicant_${crypto6.randomBytes(6).toString("hex")}`;
     const now = Date.now();
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO kyc_applications (id, user_id, full_name, id_number, id_card_url, selfie_url, status, reject_reason, reviewer_id, reviewed_at, vendor_reference, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?)`,
       [appId, userId, fullName.trim(), idNumber.trim(), idCardUrl, selfieUrl, vendorRef, now]
     );
-    const created = this.dbMgr.queryOne("SELECT * FROM kyc_applications WHERE id = ?", [appId]);
+    const created = await this.dbMgr.queryOne(
+      "SELECT * FROM kyc_applications WHERE id = ?",
+      [appId]
+    );
     if (!created) throw new Error("Failed to record KYC application");
     return created;
   }
-  /**
-   * Get latest KYC application for a user
-   */
-  getApplicationByUserId(userId) {
+  async getApplicationByUserId(userId) {
     return this.dbMgr.queryOne(
       "SELECT * FROM kyc_applications WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
       [userId]
     );
   }
-  /**
-   * List all pending KYC applications for Admin review
-   */
-  getPendingApplications() {
+  async getPendingApplications() {
     return this.dbMgr.query(
       `SELECT * FROM kyc_applications WHERE status = 'pending' ORDER BY created_at ASC`
     );
   }
-  /**
-   * Admin or automated review action
-   */
-  reviewApplication(params) {
+  async reviewApplication(params) {
     const { applicationId, reviewerId, decision, rejectReason } = params;
-    const app = this.dbMgr.queryOne("SELECT * FROM kyc_applications WHERE id = ?", [applicationId]);
-    if (!app) throw new Error("KYC Application not found");
-    if (app.status !== "pending") {
-      throw new Error(`Application already decided with status: ${app.status}`);
-    }
     const now = Date.now();
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      const app = await this.dbMgr.queryOne(
+        "SELECT * FROM kyc_applications WHERE id = ? FOR UPDATE",
+        [applicationId]
+      );
+      if (!app) throw new Error("KYC Application not found");
+      if (app.status !== "pending") {
+        throw new Error(`Application already decided with status: ${app.status}`);
+      }
+      await this.dbMgr.execute(
         `UPDATE kyc_applications
          SET status = ?, reject_reason = ?, reviewer_id = ?, reviewed_at = ?
          WHERE id = ?`,
         [decision, rejectReason || null, reviewerId, now, applicationId]
       );
       if (decision === "approved") {
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           `UPDATE users SET kyc_level = 1, daily_withdraw_limit_idr = 100000000, updated_at = ? WHERE id = ?`,
           [now, app.user_id]
         );
       }
     });
-    const updated = this.dbMgr.queryOne("SELECT * FROM kyc_applications WHERE id = ?", [applicationId]);
+    const updated = await this.dbMgr.queryOne(
+      "SELECT * FROM kyc_applications WHERE id = ?",
+      [applicationId]
+    );
     return updated;
   }
-  /**
-   * Sumsub Sandbox Webhook Simulator
-   * Simulates an inbound automated KYC webhook payload from Sumsub / Onfido.
-   */
-  simulateSumsubWebhook(params) {
-    const app = this.dbMgr.queryOne(
+  async simulateSumsubWebhook(params) {
+    const app = await this.dbMgr.queryOne(
       "SELECT * FROM kyc_applications WHERE vendor_reference = ?",
       [params.vendorReference]
     );
@@ -3220,7 +3716,7 @@ var KycService = class {
     }
     const decision = params.reviewResult === "GREEN" ? "approved" : "rejected";
     const reason = params.reviewResult === "GREEN" ? void 0 : params.moderationComment || "Failed facial biometric verification";
-    this.reviewApplication({
+    await this.reviewApplication({
       applicationId: app.id,
       reviewerId: "sys_sumsub_webhook",
       decision,
@@ -3235,7 +3731,7 @@ var KycService = class {
 };
 
 // src/server/wallet/walletService.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 var WalletService = class {
   constructor(dbMgr, ledger, kycService) {
     this.dbMgr = dbMgr;
@@ -3244,50 +3740,51 @@ var WalletService = class {
   }
   /**
    * Generates or retrieves an on-chain deposit address for a user.
-   * Hot/Cold separation: Addresses are derived from master xpub/vault; no private keys in DB!
    */
-  getOrCreateDepositAddress(userId, asset, chain) {
-    const existing = this.dbMgr.queryOne(
+  async getOrCreateDepositAddress(userId, asset, chain) {
+    const existing = await this.dbMgr.queryOne(
       "SELECT * FROM crypto_addresses WHERE user_id = ? AND asset = ? AND chain = ?",
       [userId, asset, chain]
     );
     if (existing) return existing;
-    const id = `addr_${crypto6.randomBytes(8).toString("hex")}`;
+    const id = `addr_${crypto7.randomBytes(8).toString("hex")}`;
     let address = "";
-    let memoTag = null;
+    const memoTag = null;
     if (chain.toUpperCase() === "BITCOIN") {
-      address = `bc1q${crypto6.randomBytes(16).toString("hex").substring(0, 32)}`;
+      address = `bc1q${crypto7.randomBytes(16).toString("hex").substring(0, 32)}`;
     } else if (chain.toUpperCase() === "SOLANA") {
-      address = `${crypto6.randomBytes(22).toString("base64url").substring(0, 44)}`;
+      address = `${crypto7.randomBytes(22).toString("base64url").substring(0, 44)}`;
     } else if (chain.toUpperCase() === "TRON") {
-      address = `T${crypto6.randomBytes(16).toString("hex").substring(0, 33)}`;
+      address = `T${crypto7.randomBytes(16).toString("hex").substring(0, 33)}`;
     } else {
-      address = `0x${crypto6.randomBytes(20).toString("hex")}`;
+      address = `0x${crypto7.randomBytes(20).toString("hex")}`;
     }
     const now = Date.now();
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO crypto_addresses (id, user_id, asset, chain, address, memo_tag, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [id, userId, asset, chain, address, memoTag, now]
     );
-    return this.dbMgr.queryOne("SELECT * FROM crypto_addresses WHERE id = ?", [id]);
+    return await this.dbMgr.queryOne(
+      "SELECT * FROM crypto_addresses WHERE id = ?",
+      [id]
+    );
   }
   /**
    * Simulates an incoming blockchain deposit event with N-block confirmation.
-   * Once confirmed, executes atomic deposit journal in the Ledger.
    */
-  simulateChainDeposit(params) {
+  async simulateChainDeposit(params) {
     const { address, amount, txHash, confirmations = 6 } = params;
-    const addrRecord = this.dbMgr.queryOne(
+    const addrRecord = await this.dbMgr.queryOne(
       "SELECT * FROM crypto_addresses WHERE address = ?",
       [address]
     );
     if (!addrRecord) {
       throw new Error(`Deposit address ${address} does not belong to any registered user`);
     }
-    const hash = txHash || `0x${crypto6.randomBytes(32).toString("hex")}`;
+    const hash = txHash || `0x${crypto7.randomBytes(32).toString("hex")}`;
     const idempotencyKey = `dep_chain_${hash}`;
-    const tx = this.ledger.deposit(
+    const tx = await this.ledger.deposit(
       addrRecord.user_id,
       addrRecord.asset,
       amount,
@@ -3301,16 +3798,14 @@ var WalletService = class {
     };
   }
   /**
-   * Request a withdrawal (Crypto or IDR Fiat).
-   * Verifies daily withdrawal limits and KYC name matching for bank payouts.
-   * Moves funds from AVAILABLE to LOCKED_WITHDRAW.
+   * Request a withdrawal (Crypto or IDR Fiat) inside an atomic transaction.
    */
-  requestWithdrawal(params) {
+  async requestWithdrawal(params) {
     const { userId, asset, amount, fee, destinationAddress, destinationBankName, destinationAccountName } = params;
     if (amount <= 0 || !Number.isInteger(amount)) {
       throw new Error("Withdrawal amount must be a positive integer");
     }
-    const user = this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
+    const user = await this.dbMgr.queryOne("SELECT * FROM users WHERE id = ?", [userId]);
     if (!user) throw new Error("User not found");
     if (user.status === "frozen") {
       throw new Error("Account is currently frozen. Withdrawals disabled.");
@@ -3322,7 +3817,7 @@ var WalletService = class {
       if (!destinationAccountName || !destinationBankName) {
         throw new Error("Bank name and account holder name required for IDR withdrawal");
       }
-      const kycApp = this.kycService.getApplicationByUserId(userId);
+      const kycApp = await this.kycService.getApplicationByUserId(userId);
       if (!kycApp || kycApp.status !== "approved") {
         throw new Error("Approved KYC required for IDR bank disbursement");
       }
@@ -3334,80 +3829,108 @@ var WalletService = class {
         );
       }
     }
-    const withdrawalId = `wtd_${crypto6.randomBytes(8).toString("hex")}`;
+    const withdrawalId = `wtd_${crypto7.randomBytes(8).toString("hex")}`;
     const idempotencyKey = `lock_${withdrawalId}`;
     const now = Date.now();
-    this.ledger.lockWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId);
-    this.dbMgr.execute(
-      `INSERT INTO withdrawals (id, user_id, asset, amount, fee, destination_address, destination_bank_name, destination_account_name, status, approved_by, tx_hash, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', NULL, NULL, ?, ?)`,
-      [
-        withdrawalId,
-        userId,
-        asset,
-        amount,
-        fee,
-        destinationAddress,
-        destinationBankName || null,
-        destinationAccountName || null,
-        now,
-        now
-      ]
-    );
-    return this.dbMgr.queryOne("SELECT * FROM withdrawals WHERE id = ?", [withdrawalId]);
+    return this.dbMgr.runInTransaction(async () => {
+      await this.ledger.lockWithdrawalFunds(userId, asset, amount, idempotencyKey, withdrawalId);
+      await this.dbMgr.execute(
+        `INSERT INTO withdrawals (id, user_id, asset, amount, fee, destination_address, destination_bank_name, destination_account_name, status, approved_by, tx_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', NULL, NULL, ?, ?)`,
+        [
+          withdrawalId,
+          userId,
+          asset,
+          amount,
+          fee,
+          destinationAddress,
+          destinationBankName || null,
+          destinationAccountName || null,
+          now,
+          now
+        ]
+      );
+      return await this.dbMgr.queryOne(
+        "SELECT * FROM withdrawals WHERE id = ?",
+        [withdrawalId]
+      );
+    });
   }
   /**
-   * Admin approve and execute withdrawal.
-   * Sweeps fee to sys_fee_vault and releases funds from LOCKED_WITHDRAW.
+   * Admin approve and execute withdrawal with SELECT ... FOR UPDATE row locking.
    */
-  approveWithdrawal(withdrawalId, reviewerId, txHash) {
-    const wtd = this.dbMgr.queryOne("SELECT * FROM withdrawals WHERE id = ?", [withdrawalId]);
-    if (!wtd) throw new Error("Withdrawal record not found");
-    if (wtd.status !== "pending_approval") {
-      throw new Error(`Withdrawal cannot be approved in status ${wtd.status}`);
-    }
-    const hash = txHash || `0x${crypto6.randomBytes(32).toString("hex")}`;
+  async approveWithdrawal(withdrawalId, reviewerId, txHash) {
+    const hash = txHash || `0x${crypto7.randomBytes(32).toString("hex")}`;
     const idempotencyKey = `exec_${withdrawalId}`;
     const now = Date.now();
-    this.dbMgr.runInTransaction(() => {
-      this.ledger.executeWithdrawal(wtd.user_id, wtd.asset, wtd.amount, wtd.fee, idempotencyKey, withdrawalId);
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      const wtd = await this.dbMgr.queryOne(
+        "SELECT * FROM withdrawals WHERE id = ? FOR UPDATE",
+        [withdrawalId]
+      );
+      if (!wtd) throw new Error("Withdrawal record not found");
+      if (wtd.status !== "pending_approval") {
+        throw new Error(`Withdrawal cannot be approved in status ${wtd.status}`);
+      }
+      await this.ledger.executeWithdrawal(
+        wtd.user_id,
+        wtd.asset,
+        wtd.amount,
+        wtd.fee,
+        idempotencyKey,
+        withdrawalId
+      );
+      await this.dbMgr.execute(
         `UPDATE withdrawals
          SET status = 'completed', approved_by = ?, tx_hash = ?, updated_at = ?
          WHERE id = ?`,
         [reviewerId, hash, now, withdrawalId]
       );
     });
-    return this.dbMgr.queryOne("SELECT * FROM withdrawals WHERE id = ?", [withdrawalId]);
+    return await this.dbMgr.queryOne(
+      "SELECT * FROM withdrawals WHERE id = ?",
+      [withdrawalId]
+    );
   }
   /**
-   * Admin reject withdrawal and return reserved funds back to user's AVAILABLE balance.
+   * Admin reject withdrawal with SELECT ... FOR UPDATE row locking.
    */
-  rejectWithdrawal(withdrawalId, reviewerId, reason) {
-    const wtd = this.dbMgr.queryOne("SELECT * FROM withdrawals WHERE id = ?", [withdrawalId]);
-    if (!wtd) throw new Error("Withdrawal record not found");
-    if (wtd.status !== "pending_approval") {
-      throw new Error(`Withdrawal cannot be rejected in status ${wtd.status}`);
-    }
+  async rejectWithdrawal(withdrawalId, reviewerId, _reason) {
     const idempotencyKey = `reject_${withdrawalId}`;
     const now = Date.now();
-    this.dbMgr.runInTransaction(() => {
-      this.ledger.rejectWithdrawalFunds(wtd.user_id, wtd.asset, wtd.amount, idempotencyKey, withdrawalId);
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      const wtd = await this.dbMgr.queryOne(
+        "SELECT * FROM withdrawals WHERE id = ? FOR UPDATE",
+        [withdrawalId]
+      );
+      if (!wtd) throw new Error("Withdrawal record not found");
+      if (wtd.status !== "pending_approval") {
+        throw new Error(`Withdrawal cannot be rejected in status ${wtd.status}`);
+      }
+      await this.ledger.rejectWithdrawalFunds(
+        wtd.user_id,
+        wtd.asset,
+        wtd.amount,
+        idempotencyKey,
+        withdrawalId
+      );
+      await this.dbMgr.execute(
         `UPDATE withdrawals
          SET status = 'rejected', approved_by = ?, updated_at = ?
          WHERE id = ?`,
         [reviewerId, now, withdrawalId]
       );
     });
-    return this.dbMgr.queryOne("SELECT * FROM withdrawals WHERE id = ?", [withdrawalId]);
+    return await this.dbMgr.queryOne(
+      "SELECT * FROM withdrawals WHERE id = ?",
+      [withdrawalId]
+    );
   }
   /**
    * Virtual Account Sandbox Adapter
-   * Creates an interactive virtual account for instant IDR deposits (BCA, Mandiri, BRI, BNI).
    */
-  createVirtualAccount(userId, bankCode) {
-    const user = this.dbMgr.queryOne("SELECT email FROM users WHERE id = ?", [userId]);
+  async createVirtualAccount(userId, bankCode) {
+    const user = await this.dbMgr.queryOne("SELECT email FROM users WHERE id = ?", [userId]);
     const cleanBank = bankCode.toUpperCase();
     const bankPrefixes = {
       BCA: "8808",
@@ -3427,15 +3950,14 @@ var WalletService = class {
   }
   /**
    * Virtual Account Webhook Simulator
-   * Simulates bank payment gateway callback (e.g. Midtrans / Xendit).
    */
-  simulateVaPaymentWebhook(params) {
+  async simulateVaPaymentWebhook(params) {
     const { virtualAccountNumber, paidAmount, userId } = params;
     if (paidAmount <= 0) {
       throw new Error("Paid amount must be greater than zero");
     }
     const idempotencyKey = `va_pay_${virtualAccountNumber}_${Date.now()}`;
-    const tx = this.ledger.deposit(
+    const tx = await this.ledger.deposit(
       userId,
       "IDR",
       paidAmount,
@@ -3451,10 +3973,9 @@ var WalletService = class {
 };
 
 // src/server/api/apiKeyService.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 var ApiKeyService = class _ApiKeyService {
   static {
-    // In-memory rate limit tracker: keyId -> Array of timestamps (ms)
     this.rateLimitMap = /* @__PURE__ */ new Map();
   }
   constructor(dbMgr) {
@@ -3464,17 +3985,17 @@ var ApiKeyService = class _ApiKeyService {
    * Generates a new API key pair.
    * Enforces security policy: 'withdraw' permission is never permitted on API keys.
    */
-  createApiKey(userId, permissions = ["read", "trade"], ipWhitelist, rateLimitRpm = 120) {
+  async createApiKey(userId, permissions = ["read", "trade"], ipWhitelist, rateLimitRpm = 120) {
     const allowedPerms = permissions.filter((p) => p === "read" || p === "trade");
     if (allowedPerms.length === 0) {
       allowedPerms.push("read");
     }
-    const keyId = `smi_${crypto7.randomBytes(16).toString("hex")}`;
-    const rawSecret = crypto7.randomBytes(32).toString("hex");
-    const secretHash = crypto7.createHash("sha256").update(rawSecret).digest("hex");
-    const id = `apk_${crypto7.randomBytes(8).toString("hex")}`;
+    const keyId = `smi_${crypto8.randomBytes(16).toString("hex")}`;
+    const rawSecret = crypto8.randomBytes(32).toString("hex");
+    const secretHash = crypto8.createHash("sha256").update(rawSecret).digest("hex");
+    const id = `apk_${crypto8.randomBytes(8).toString("hex")}`;
     const now = Date.now();
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO api_keys (id, user_id, key_id, secret_hash, permissions, ip_whitelist, rate_limit_rpm, is_active, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       [
@@ -3496,26 +4017,31 @@ var ApiKeyService = class _ApiKeyService {
       rateLimitRpm
     };
   }
-  listApiKeys(userId) {
+  async listApiKeys(userId) {
     return this.dbMgr.query(
       `SELECT id, user_id, key_id, permissions, ip_whitelist, rate_limit_rpm, is_active, created_at
        FROM api_keys WHERE user_id = ? ORDER BY created_at DESC`,
       [userId]
     );
   }
-  revokeApiKey(userId, keyId) {
-    this.dbMgr.execute("UPDATE api_keys SET is_active = 0 WHERE key_id = ? AND user_id = ?", [keyId, userId]);
+  async revokeApiKey(userId, keyId) {
+    await this.dbMgr.execute("UPDATE api_keys SET is_active = 0 WHERE key_id = ? AND user_id = ?", [
+      keyId,
+      userId
+    ]);
   }
   /**
    * Verify HMAC-SHA256 signature and validate rate limits + IP whitelist
    */
-  verifySignature(params) {
-    const { keyId, timestamp, signature, method, path: path3, body, clientIp, requiredPermission } = params;
+  async verifySignature(params) {
+    const { keyId, timestamp, signature, method, path: path5, body, clientIp, requiredPermission } = params;
     const now = Date.now();
     if (Math.abs(now - timestamp) > 3e4) {
       return { valid: false, error: "Timestamp drift exceeds 30 seconds" };
     }
-    const key = this.dbMgr.queryOne("SELECT * FROM api_keys WHERE key_id = ?", [keyId]);
+    const key = await this.dbMgr.queryOne("SELECT * FROM api_keys WHERE key_id = ?", [
+      keyId
+    ]);
     if (!key || key.is_active !== 1) {
       return { valid: false, error: "Invalid or deactivated API key" };
     }
@@ -3537,8 +4063,8 @@ var ApiKeyService = class _ApiKeyService {
     }
     validTimestamps.push(now);
     _ApiKeyService.rateLimitMap.set(keyId, validTimestamps);
-    const payload = `${timestamp}${method.toUpperCase()}${path3}${body || ""}`;
-    const expectedSig = crypto7.createHmac("sha256", key.secret_hash).update(payload).digest("hex");
+    const payload = `${timestamp}${method.toUpperCase()}${path5}${body || ""}`;
+    const expectedSig = crypto8.createHmac("sha256", key.secret_hash).update(payload).digest("hex");
     if (expectedSig !== signature.toLowerCase()) {
       return { valid: false, error: "Invalid HMAC signature" };
     }
@@ -3547,7 +4073,7 @@ var ApiKeyService = class _ApiKeyService {
 };
 
 // src/server/compliance/complianceService.ts
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 var ComplianceService = class {
   constructor(dbMgr) {
     this.dbMgr = dbMgr;
@@ -3555,53 +4081,41 @@ var ComplianceService = class {
   /**
    * Append-only immutable audit log record
    */
-  logAudit(actorId, action, resource, payload, ipAddress) {
-    const id = `aud_${crypto8.randomBytes(8).toString("hex")}`;
+  async logAudit(actorId, action, resource, payload, ipAddress) {
+    const id = `aud_${crypto9.randomBytes(8).toString("hex")}`;
     const now = Date.now();
     const payloadJson = payload ? JSON.stringify(payload) : null;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO audit_logs (id, actor_id, action, resource, ip_address, payload_json, timestamp)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [id, actorId, action, resource, ipAddress || null, payloadJson, now]
     );
   }
-  getAuditLogs(limit = 100) {
+  async getAuditLogs(limit = 100) {
     return this.dbMgr.query(
       "SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?",
       [limit]
     );
   }
-  /**
-   * Freezes a user account (prevents all trading, withdrawals, and balance movements)
-   */
-  freezeAccount(userId, reason, adminId, ipAddress) {
-    this.dbMgr.execute(
-      `UPDATE users SET status = 'frozen', updated_at = ? WHERE id = ?`,
-      [Date.now(), userId]
-    );
-    this.logAudit(adminId, "ACCOUNT_FREEZE", `user:${userId}`, { reason }, ipAddress);
+  async freezeAccount(userId, reason, adminId, ipAddress) {
+    await this.dbMgr.execute(`UPDATE users SET status = 'frozen', updated_at = ? WHERE id = ?`, [
+      Date.now(),
+      userId
+    ]);
+    await this.logAudit(adminId, "ACCOUNT_FREEZE", `user:${userId}`, { reason }, ipAddress);
   }
-  /**
-   * Unfreezes a user account
-   */
-  unfreezeAccount(userId, reason, adminId, ipAddress) {
-    this.dbMgr.execute(
-      `UPDATE users SET status = 'active', updated_at = ? WHERE id = ?`,
-      [Date.now(), userId]
-    );
-    this.logAudit(adminId, "ACCOUNT_UNFREEZE", `user:${userId}`, { reason }, ipAddress);
+  async unfreezeAccount(userId, reason, adminId, ipAddress) {
+    await this.dbMgr.execute(`UPDATE users SET status = 'active', updated_at = ? WHERE id = ?`, [
+      Date.now(),
+      userId
+    ]);
+    await this.logAudit(adminId, "ACCOUNT_UNFREEZE", `user:${userId}`, { reason }, ipAddress);
   }
-  /**
-   * Scans system for suspicious financial patterns (AML Monitoring):
-   * 1. High-frequency withdrawals in 24 hours.
-   * 2. Single transaction exceeding 500,000,000 IDR.
-   * 3. Multiple concurrent IP logins from different subnets within 1 hour.
-   */
-  scanSuspiciousActivities() {
+  async scanSuspiciousActivities() {
     const alerts = [];
     const now = Date.now();
     const dayAgo = now - 24 * 60 * 60 * 1e3;
-    const largeWithdrawals = this.dbMgr.query(
+    const largeWithdrawals = await this.dbMgr.query(
       `SELECT * FROM withdrawals WHERE amount >= 500000000 AND created_at >= ?`,
       [dayAgo]
     );
@@ -3611,12 +4125,12 @@ var ComplianceService = class {
         severity: "HIGH",
         userId: w.user_id,
         type: "LARGE_WITHDRAWAL_THRESHOLD",
-        description: `Single withdrawal of ${w.amount.toLocaleString()} ${w.asset} exceeds 500M IDR threshold`,
+        description: `Single withdrawal of ${Number(w.amount).toLocaleString()} ${w.asset} exceeds 500M IDR threshold`,
         timestamp: w.created_at
       });
     }
-    const userWithdrawCount = this.dbMgr.query(
-      `SELECT user_id, COUNT(*) as count FROM withdrawals WHERE created_at >= ? GROUP BY user_id HAVING count >= 3`,
+    const userWithdrawCount = await this.dbMgr.query(
+      `SELECT user_id, COUNT(*) as count FROM withdrawals WHERE created_at >= ? GROUP BY user_id HAVING COUNT(*) >= 3`,
       [dayAgo]
     );
     for (const u of userWithdrawCount) {
@@ -3631,25 +4145,34 @@ var ComplianceService = class {
     }
     return alerts;
   }
-  /**
-   * Generates CSV compliance report for regulators (OJK/Bappebti)
-   */
-  generateComplianceReport(type) {
+  async generateComplianceReport(type) {
     if (type === "TRADES") {
-      const trades = this.dbMgr.query("SELECT * FROM trades ORDER BY timestamp DESC LIMIT 1000");
+      const trades = await this.dbMgr.query(
+        "SELECT * FROM trades ORDER BY timestamp DESC LIMIT 1000"
+      );
       const headers2 = "ID,Pair,Price,Amount,Total,Side,MakerID,TakerID,Timestamp\n";
-      const rows2 = trades.map((t) => `${t.id},${t.pair_id},${t.price},${t.amount},${t.total},${t.side},${t.maker_user_id},${t.taker_user_id},${new Date(t.timestamp).toISOString()}`).join("\n");
+      const rows2 = trades.map(
+        (t) => `${t.id},${t.pair_id},${t.price},${t.amount},${t.total},${t.side},${t.maker_user_id},${t.taker_user_id},${new Date(Number(t.timestamp)).toISOString()}`
+      ).join("\n");
       return headers2 + rows2;
     }
     if (type === "AUDIT") {
-      const logs = this.dbMgr.query("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 1000");
+      const logs = await this.dbMgr.query(
+        "SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 1000"
+      );
       const headers2 = "ID,ActorID,Action,Resource,IPAddress,Timestamp\n";
-      const rows2 = logs.map((l) => `${l.id},${l.actor_id},${l.action},${l.resource},${l.ip_address || ""},${new Date(l.timestamp).toISOString()}`).join("\n");
+      const rows2 = logs.map(
+        (l) => `${l.id},${l.actor_id},${l.action},${l.resource},${l.ip_address || ""},${new Date(Number(l.timestamp)).toISOString()}`
+      ).join("\n");
       return headers2 + rows2;
     }
-    const entries = this.dbMgr.query("SELECT * FROM ledger_entries ORDER BY created_at DESC LIMIT 1000");
+    const entries = await this.dbMgr.query(
+      "SELECT * FROM ledger_entries ORDER BY created_at DESC LIMIT 1000"
+    );
     const headers = "ID,TransactionID,AccountID,Asset,EntryType,Amount,BalanceBefore,BalanceAfter,Timestamp\n";
-    const rows = entries.map((e) => `${e.id},${e.transaction_id},${e.account_id},${e.asset},${e.entry_type},${e.amount},${e.balance_before},${e.balance_after},${new Date(e.created_at).toISOString()}`).join("\n");
+    const rows = entries.map(
+      (e) => `${e.id},${e.transaction_id},${e.account_id},${e.asset},${e.entry_type},${e.amount},${e.balance_before},${e.balance_after},${new Date(Number(e.created_at)).toISOString()}`
+    ).join("\n");
     return headers + rows;
   }
 };
@@ -3704,7 +4227,7 @@ var EventLoopMonitor = class {
 };
 
 // src/server/isolation/botJobQueueService.ts
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 var QueueBackpressureError = class extends Error {
   constructor(queueDepth, maxQueueDepth) {
     super(`Bot job queue saturated (${queueDepth}/${maxQueueDepth}); backpressure active`);
@@ -3729,25 +4252,28 @@ var BotJobQueueService = class {
       options.baseRetryDelayMs ?? Number(process.env.BOT_JOB_RETRY_DELAY_MS || 1e3)
     );
   }
-  enqueueJob(input, nowMs = Date.now()) {
-    const existing = this.dbMgr.queryOne(
+  async enqueueJob(input, nowMs = Date.now()) {
+    const existing = await this.dbMgr.queryOne(
       "SELECT * FROM bot_jobs WHERE idempotency_key = ?",
-      [input.idempotencyKey]
+      [input.idempotencyKey],
+      "worker"
     );
     if (existing) {
       return { job: existing, deduplicated: true };
     }
-    const activeRow = this.dbMgr.queryOne(
-      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status IN ('PENDING', 'CLAIMED', 'RUNNING')"
+    const activeRow = await this.dbMgr.queryOne(
+      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status IN ('PENDING', 'CLAIMED', 'RUNNING')",
+      [],
+      "worker"
     );
-    const activeDepth = activeRow?.cnt || 0;
+    const activeDepth = Number(activeRow?.cnt || 0);
     if (activeDepth >= this.maxQueueDepth) {
       throw new QueueBackpressureError(activeDepth, this.maxQueueDepth);
     }
-    const id = `bjob_${crypto9.randomBytes(8).toString("hex")}`;
+    const id = `bjob_${crypto10.randomBytes(8).toString("hex")}`;
     const maxRetries = Math.max(0, input.maxRetries ?? 3);
     const nextRunAt = input.runAtMs ?? nowMs;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO bot_jobs (
         id, bot_id, bot_type, user_id, environment, idempotency_key,
         status, priority, payload_json, retry_count, max_retries,
@@ -3767,89 +4293,113 @@ var BotJobQueueService = class {
         nextRunAt,
         nowMs,
         nowMs
-      ]
+      ],
+      "worker"
     );
-    const created = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [id]);
+    const created = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [id],
+      "worker"
+    );
     if (!created) {
       throw new Error("Failed to persist bot job");
     }
     return { job: created, deduplicated: false };
   }
-  claimNextJobs(workerId, limit = 1, leaseMs = this.defaultLeaseMs, botTypes, nowMs = Date.now()) {
+  async claimNextJobs(workerId, limit = 1, leaseMs = this.defaultLeaseMs, botTypes, nowMs = Date.now()) {
     const safeLimit = Math.max(1, Math.min(50, limit));
     const lockUntil = nowMs + Math.max(100, leaseMs);
-    return this.dbMgr.runInTransaction(() => {
-      let sql = `
-        SELECT * FROM bot_jobs
-        WHERE status = 'PENDING'
-          AND next_run_at <= ?
-      `;
-      const params = [nowMs];
-      if (botTypes && botTypes.length > 0) {
-        const placeholders = botTypes.map(() => "?").join(",");
-        sql += ` AND bot_type IN (${placeholders})`;
-        params.push(...botTypes);
-      }
-      sql += ` ORDER BY priority ASC, next_run_at ASC, created_at ASC LIMIT ?`;
-      params.push(safeLimit);
-      const candidates = this.dbMgr.query(sql, params);
-      const claimed = [];
-      for (const job of candidates) {
-        this.dbMgr.execute(
-          `UPDATE bot_jobs
-           SET status = 'CLAIMED',
-               worker_id = ?,
-               locked_until = ?,
-               updated_at = ?
-           WHERE id = ? AND status = 'PENDING'`,
-          [workerId, lockUntil, nowMs, job.id]
-        );
-        const refreshed = this.dbMgr.queryOne(
-          "SELECT * FROM bot_jobs WHERE id = ? AND worker_id = ? AND status = 'CLAIMED'",
-          [job.id, workerId]
-        );
-        if (refreshed) {
-          claimed.push(refreshed);
+    return this.dbMgr.runInTransaction(
+      async () => {
+        let sql = `
+          SELECT * FROM bot_jobs
+          WHERE status = 'PENDING'
+            AND next_run_at <= ?
+        `;
+        const params = [nowMs];
+        if (botTypes && botTypes.length > 0) {
+          const placeholders = botTypes.map(() => "?").join(",");
+          sql += ` AND bot_type IN (${placeholders})`;
+          params.push(...botTypes);
         }
-      }
-      return claimed;
-    });
+        sql += ` ORDER BY priority ASC, next_run_at ASC, created_at ASC LIMIT ? FOR UPDATE SKIP LOCKED`;
+        params.push(safeLimit);
+        const candidates = await this.dbMgr.query(sql, params, "worker");
+        const claimed = [];
+        for (const job of candidates) {
+          await this.dbMgr.execute(
+            `UPDATE bot_jobs
+             SET status = 'CLAIMED',
+                 worker_id = ?,
+                 locked_until = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'PENDING'`,
+            [workerId, lockUntil, nowMs, job.id],
+            "worker"
+          );
+          const refreshed = await this.dbMgr.queryOne(
+            "SELECT * FROM bot_jobs WHERE id = ? AND worker_id = ? AND status = 'CLAIMED'",
+            [job.id, workerId],
+            "worker"
+          );
+          if (refreshed) {
+            claimed.push(refreshed);
+          }
+        }
+        return claimed;
+      },
+      { lane: "worker", maxRetries: 2 }
+    );
   }
-  markRunning(jobId, workerId, leaseMs = this.defaultLeaseMs, nowMs = Date.now()) {
+  async markRunning(jobId, workerId, leaseMs = this.defaultLeaseMs, nowMs = Date.now()) {
     const lockUntil = nowMs + Math.max(100, leaseMs);
-    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    const current = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [jobId],
+      "worker"
+    );
     if (!current || current.worker_id !== workerId || !["CLAIMED", "RUNNING"].includes(current.status)) {
       return false;
     }
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'RUNNING',
            locked_until = ?,
            started_at = COALESCE(started_at, ?),
            updated_at = ?
        WHERE id = ? AND worker_id = ?`,
-      [lockUntil, nowMs, nowMs, jobId, workerId]
+      [lockUntil, nowMs, nowMs, jobId, workerId],
+      "worker"
     );
     return true;
   }
-  extendLease(jobId, workerId, extendMs = this.defaultLeaseMs, nowMs = Date.now()) {
-    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  async extendLease(jobId, workerId, extendMs = this.defaultLeaseMs, nowMs = Date.now()) {
+    const current = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [jobId],
+      "worker"
+    );
     if (!current || current.worker_id !== workerId || !["CLAIMED", "RUNNING"].includes(current.status)) {
       return false;
     }
     const newLock = nowMs + Math.max(100, extendMs);
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       "UPDATE bot_jobs SET locked_until = ?, updated_at = ? WHERE id = ? AND worker_id = ?",
-      [newLock, nowMs, jobId, workerId]
+      [newLock, nowMs, jobId, workerId],
+      "worker"
     );
     return true;
   }
-  completeJob(jobId, workerId, nowMs = Date.now()) {
-    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  async completeJob(jobId, workerId, nowMs = Date.now()) {
+    const current = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [jobId],
+      "worker"
+    );
     if (!current || current.worker_id !== workerId) {
       return current;
     }
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'COMPLETED',
            locked_until = NULL,
@@ -3857,19 +4407,24 @@ var BotJobQueueService = class {
            failure_reason = NULL,
            updated_at = ?
        WHERE id = ? AND worker_id = ?`,
-      [nowMs, nowMs, jobId, workerId]
+      [nowMs, nowMs, jobId, workerId],
+      "worker"
     );
-    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId], "worker");
   }
-  failJob(jobId, workerId, reason, retryDelayMs = this.baseRetryDelayMs, nowMs = Date.now()) {
-    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  async failJob(jobId, workerId, reason, retryDelayMs = this.baseRetryDelayMs, nowMs = Date.now()) {
+    const current = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [jobId],
+      "worker"
+    );
     if (!current || current.worker_id !== workerId) {
       return current;
     }
-    const nextRetry = current.retry_count + 1;
-    const exhausted = nextRetry > current.max_retries;
+    const nextRetry = Number(current.retry_count) + 1;
+    const exhausted = nextRetry > Number(current.max_retries);
     if (exhausted) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE bot_jobs
          SET status = 'DEAD_LETTER',
              retry_count = ?,
@@ -3878,11 +4433,12 @@ var BotJobQueueService = class {
              failure_reason = ?,
              updated_at = ?
          WHERE id = ?`,
-        [nextRetry, nowMs, reason, nowMs, jobId]
+        [nextRetry, nowMs, reason, nowMs, jobId],
+        "worker"
       );
     } else {
       const backoffMs = Math.min(6e4, Math.max(50, retryDelayMs) * Math.pow(2, nextRetry - 1));
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE bot_jobs
          SET status = 'PENDING',
              retry_count = ?,
@@ -3892,22 +4448,20 @@ var BotJobQueueService = class {
              failure_reason = ?,
              updated_at = ?
          WHERE id = ?`,
-        [nextRetry, nowMs + backoffMs, reason, nowMs, jobId]
+        [nextRetry, nowMs + backoffMs, reason, nowMs, jobId],
+        "worker"
       );
     }
-    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId], "worker");
   }
-  /**
-   * Called during graceful SIGTERM/SIGINT shutdown if any claimed jobs remain unfinished
-   * so they return to PENDING immediately rather than waiting for lease expiration.
-   */
-  releaseWorkerJobs(workerId, nowMs = Date.now()) {
-    const held = this.dbMgr.query(
+  async releaseWorkerJobs(workerId, nowMs = Date.now()) {
+    const held = await this.dbMgr.query(
       "SELECT id FROM bot_jobs WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')",
-      [workerId]
+      [workerId],
+      "worker"
     );
     if (held.length === 0) return 0;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'PENDING',
            worker_id = NULL,
@@ -3915,78 +4469,91 @@ var BotJobQueueService = class {
            next_run_at = ?,
            updated_at = ?
        WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')`,
-      [nowMs, nowMs, workerId]
+      [nowMs, nowMs, workerId],
+      "worker"
     );
     return held.length;
   }
-  /**
-   * Reclaims jobs whose holding worker crashed or stalled past `locked_until`.
-   * Re-queues up to `max_retries`, then transitions to `DEAD_LETTER`.
-   */
-  reclaimStaleJobs(nowMs = Date.now()) {
-    return this.dbMgr.runInTransaction(() => {
-      const stale = this.dbMgr.query(
-        `SELECT * FROM bot_jobs
-         WHERE status IN ('CLAIMED', 'RUNNING')
-           AND locked_until IS NOT NULL
-           AND locked_until <= ?`,
-        [nowMs]
-      );
-      let requeued = 0;
-      let deadLettered = 0;
-      for (const job of stale) {
-        const nextRetry = job.retry_count + 1;
-        if (nextRetry > job.max_retries) {
-          this.dbMgr.execute(
-            `UPDATE bot_jobs
-             SET status = 'DEAD_LETTER',
-                 retry_count = ?,
-                 worker_id = NULL,
-                 locked_until = NULL,
-                 finished_at = ?,
-                 failure_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-            [nextRetry, nowMs, "LEASE_EXPIRED_MAX_RETRIES_EXCEEDED", nowMs, job.id]
-          );
-          deadLettered += 1;
-        } else {
-          this.dbMgr.execute(
-            `UPDATE bot_jobs
-             SET status = 'PENDING',
-                 retry_count = ?,
-                 worker_id = NULL,
-                 locked_until = NULL,
-                 next_run_at = ?,
-                 failure_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-            [nextRetry, nowMs, "LEASE_EXPIRED_STALE_WORKER", nowMs, job.id]
-          );
-          requeued += 1;
+  async reclaimStaleJobs(nowMs = Date.now()) {
+    return this.dbMgr.runInTransaction(
+      async () => {
+        const stale = await this.dbMgr.query(
+          `SELECT * FROM bot_jobs
+           WHERE status IN ('CLAIMED', 'RUNNING')
+             AND locked_until IS NOT NULL
+             AND locked_until <= ?
+           FOR UPDATE SKIP LOCKED`,
+          [nowMs],
+          "worker"
+        );
+        let requeued = 0;
+        let deadLettered = 0;
+        for (const job of stale) {
+          const nextRetry = Number(job.retry_count) + 1;
+          if (nextRetry > Number(job.max_retries)) {
+            await this.dbMgr.execute(
+              `UPDATE bot_jobs
+               SET status = 'DEAD_LETTER',
+                   retry_count = ?,
+                   worker_id = NULL,
+                   locked_until = NULL,
+                   finished_at = ?,
+                   failure_reason = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              [nextRetry, nowMs, "LEASE_EXPIRED_MAX_RETRIES_EXCEEDED", nowMs, job.id],
+              "worker"
+            );
+            deadLettered += 1;
+          } else {
+            await this.dbMgr.execute(
+              `UPDATE bot_jobs
+               SET status = 'PENDING',
+                   retry_count = ?,
+                   worker_id = NULL,
+                   locked_until = NULL,
+                   next_run_at = ?,
+                   failure_reason = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              [nextRetry, nowMs, "LEASE_EXPIRED_STALE_WORKER", nowMs, job.id],
+              "worker"
+            );
+            requeued += 1;
+          }
         }
-      }
-      return { requeued, deadLettered };
-    });
-  }
-  getJobById(jobId) {
-    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
-  }
-  getJobByIdempotencyKey(key) {
-    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE idempotency_key = ?", [key]);
-  }
-  listDeadLetterJobs(limit = 100) {
-    return this.dbMgr.query(
-      "SELECT * FROM bot_jobs WHERE status = 'DEAD_LETTER' ORDER BY updated_at DESC LIMIT ?",
-      [Math.max(1, Math.min(500, limit))]
+        return { requeued, deadLettered };
+      },
+      { lane: "worker", maxRetries: 2 }
     );
   }
-  requeueDeadLetterJob(jobId, nowMs = Date.now()) {
-    const existing = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  async getJobById(jobId) {
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId], "worker");
+  }
+  async getJobByIdempotencyKey(key) {
+    return this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE idempotency_key = ?",
+      [key],
+      "worker"
+    );
+  }
+  async listDeadLetterJobs(limit = 100) {
+    return this.dbMgr.query(
+      "SELECT * FROM bot_jobs WHERE status = 'DEAD_LETTER' ORDER BY updated_at DESC LIMIT ?",
+      [Math.max(1, Math.min(500, limit))],
+      "worker"
+    );
+  }
+  async requeueDeadLetterJob(jobId, nowMs = Date.now()) {
+    const existing = await this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE id = ?",
+      [jobId],
+      "worker"
+    );
     if (!existing || existing.status !== "DEAD_LETTER") {
       return null;
     }
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE bot_jobs
        SET status = 'PENDING',
            retry_count = 0,
@@ -3997,28 +4564,33 @@ var BotJobQueueService = class {
            failure_reason = NULL,
            updated_at = ?
        WHERE id = ?`,
-      [nowMs, nowMs, jobId]
+      [nowMs, nowMs, jobId],
+      "worker"
     );
-    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId], "worker");
   }
-  pruneCompletedJobs(olderThanMs = 24 * 60 * 60 * 1e3, nowMs = Date.now()) {
+  async pruneCompletedJobs(olderThanMs = 24 * 60 * 60 * 1e3, nowMs = Date.now()) {
     const cutoff = nowMs - Math.max(6e4, olderThanMs);
-    const toDelete = this.dbMgr.queryOne(
+    const toDelete = await this.dbMgr.queryOne(
       "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
-      [cutoff]
+      [cutoff],
+      "worker"
     );
-    const count = toDelete?.cnt || 0;
+    const count = Number(toDelete?.cnt || 0);
     if (count > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "DELETE FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
-        [cutoff]
+        [cutoff],
+        "worker"
       );
     }
     return count;
   }
-  getQueueStats(nowMs = Date.now()) {
-    const rows = this.dbMgr.query(
-      "SELECT status, COUNT(*) as cnt FROM bot_jobs GROUP BY status"
+  async getQueueStats(nowMs = Date.now()) {
+    const rows = await this.dbMgr.query(
+      "SELECT status, COUNT(*) as cnt FROM bot_jobs GROUP BY status",
+      [],
+      "worker"
     );
     const map = {};
     for (const r of rows) {
@@ -4031,8 +4603,10 @@ var BotJobQueueService = class {
     const failed = map.FAILED || 0;
     const deadLetter = map.DEAD_LETTER || 0;
     const activeDepth = pending + claimed + running;
-    const oldest = this.dbMgr.queryOne(
-      "SELECT MIN(created_at) as min_ts FROM bot_jobs WHERE status = 'PENDING'"
+    const oldest = await this.dbMgr.queryOne(
+      "SELECT MIN(created_at) as min_ts FROM bot_jobs WHERE status = 'PENDING'",
+      [],
+      "worker"
     );
     const oldestPendingAgeMs = oldest?.min_ts ? Math.max(0, nowMs - Number(oldest.min_ts)) : 0;
     return {
@@ -4057,15 +4631,30 @@ var WorkerHeartbeatService = class {
     this.dbMgr = dbMgr;
     this.staleThresholdMs = staleThresholdMs;
   }
-  upsertHeartbeat(input) {
+  async upsertHeartbeat(input) {
     const now = input.nowMs ?? Date.now();
-    this.dbMgr.execute(
-      `INSERT OR REPLACE INTO worker_heartbeats (
+    await this.dbMgr.execute(
+      `INSERT INTO worker_heartbeats (
         worker_id, service_role, pid, hostname, status,
         cpu_pct, event_loop_lag_ms, event_loop_lag_p99_ms,
         memory_rss_mb, heap_used_mb, active_jobs, concurrency_limit,
         last_heartbeat_at, started_at, meta_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (worker_id) DO UPDATE SET
+        service_role = EXCLUDED.service_role,
+        pid = EXCLUDED.pid,
+        hostname = EXCLUDED.hostname,
+        status = EXCLUDED.status,
+        cpu_pct = EXCLUDED.cpu_pct,
+        event_loop_lag_ms = EXCLUDED.event_loop_lag_ms,
+        event_loop_lag_p99_ms = EXCLUDED.event_loop_lag_p99_ms,
+        memory_rss_mb = EXCLUDED.memory_rss_mb,
+        heap_used_mb = EXCLUDED.heap_used_mb,
+        active_jobs = EXCLUDED.active_jobs,
+        concurrency_limit = EXCLUDED.concurrency_limit,
+        last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+        started_at = EXCLUDED.started_at,
+        meta_json = EXCLUDED.meta_json`,
       [
         input.workerId,
         input.serviceRole,
@@ -4082,18 +4671,22 @@ var WorkerHeartbeatService = class {
         now,
         input.startedAt,
         input.meta ? JSON.stringify(input.meta) : null
-      ]
+      ],
+      "worker"
     );
   }
-  markStopped(workerId, nowMs = Date.now()) {
-    this.dbMgr.execute(
+  async markStopped(workerId, nowMs = Date.now()) {
+    await this.dbMgr.execute(
       `UPDATE worker_heartbeats SET status = 'STOPPED', active_jobs = 0, last_heartbeat_at = ? WHERE worker_id = ?`,
-      [nowMs, workerId]
+      [nowMs, workerId],
+      "worker"
     );
   }
-  listHeartbeats(nowMs = Date.now()) {
-    const rows = this.dbMgr.query(
-      "SELECT * FROM worker_heartbeats ORDER BY service_role ASC, last_heartbeat_at DESC"
+  async listHeartbeats(nowMs = Date.now()) {
+    const rows = await this.dbMgr.query(
+      "SELECT * FROM worker_heartbeats ORDER BY service_role ASC, last_heartbeat_at DESC",
+      [],
+      "worker"
     );
     return rows.map((row) => {
       const ageMs = Math.max(0, nowMs - Number(row.last_heartbeat_at || 0));
@@ -4112,17 +4705,19 @@ var WorkerHeartbeatService = class {
       };
     });
   }
-  pruneStoppedHeartbeats(olderThanMs = 36e5, nowMs = Date.now()) {
+  async pruneStoppedHeartbeats(olderThanMs = 36e5, nowMs = Date.now()) {
     const cutoff = nowMs - Math.max(6e4, olderThanMs);
-    const cntRow = this.dbMgr.queryOne(
+    const cntRow = await this.dbMgr.queryOne(
       "SELECT COUNT(*) as cnt FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
-      [cutoff]
+      [cutoff],
+      "worker"
     );
-    const count = cntRow?.cnt || 0;
+    const count = Number(cntRow?.cnt || 0);
     if (count > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "DELETE FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
-        [cutoff]
+        [cutoff],
+        "worker"
       );
     }
     return count;
@@ -4130,73 +4725,87 @@ var WorkerHeartbeatService = class {
 };
 
 // src/server/isolation/outboxService.ts
-import crypto10 from "node:crypto";
+import crypto11 from "node:crypto";
 var OutboxService = class {
   constructor(dbMgr, maxRetries = 5) {
     this.dbMgr = dbMgr;
     this.maxRetries = maxRetries;
   }
-  enqueue(params) {
-    const id = `obx_${crypto10.randomBytes(8).toString("hex")}`;
+  async enqueue(params) {
+    const id = `obx_${crypto11.randomBytes(8).toString("hex")}`;
     const now = params.nowMs ?? Date.now();
     const payloadJson = JSON.stringify(params.payload ?? {});
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO outbox_events (
         id, aggregate_type, aggregate_id, event_type, topic, payload_json,
         status, retry_count, created_at, published_at
       ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, NULL)`,
       [id, params.aggregateType, params.aggregateId, params.eventType, params.topic, payloadJson, now]
     );
-    const row = this.dbMgr.queryOne("SELECT * FROM outbox_events WHERE id = ?", [id]);
+    const row = await this.dbMgr.queryOne("SELECT * FROM outbox_events WHERE id = ?", [
+      id
+    ]);
     if (!row) throw new Error("Failed to insert outbox event");
     return row;
   }
-  fetchPending(limit = 50) {
+  async fetchPending(limit = 50) {
     return this.dbMgr.query(
       "SELECT * FROM outbox_events WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?",
-      [Math.max(1, Math.min(500, limit))]
+      [Math.max(1, Math.min(500, limit))],
+      "worker"
     );
   }
-  markPublished(eventId, nowMs = Date.now()) {
-    this.dbMgr.execute(
+  async markPublished(eventId, nowMs = Date.now()) {
+    await this.dbMgr.execute(
       `UPDATE outbox_events SET status = 'PUBLISHED', published_at = ? WHERE id = ?`,
-      [nowMs, eventId]
+      [nowMs, eventId],
+      "worker"
     );
   }
-  markRetryOrDeadLetter(eventId) {
-    const row = this.dbMgr.queryOne("SELECT * FROM outbox_events WHERE id = ?", [eventId]);
+  async markRetryOrDeadLetter(eventId) {
+    const row = await this.dbMgr.queryOne(
+      "SELECT * FROM outbox_events WHERE id = ?",
+      [eventId],
+      "worker"
+    );
     if (!row) return;
-    const nextRetry = row.retry_count + 1;
+    const nextRetry = Number(row.retry_count) + 1;
     if (nextRetry >= this.maxRetries) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE outbox_events SET status = 'DEAD_LETTER', retry_count = ? WHERE id = ?`,
-        [nextRetry, eventId]
+        [nextRetry, eventId],
+        "worker"
       );
     } else {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE outbox_events SET retry_count = ? WHERE id = ?`,
-        [nextRetry, eventId]
+        [nextRetry, eventId],
+        "worker"
       );
     }
   }
-  prunePublished(olderThanMs = 6 * 36e5, nowMs = Date.now()) {
+  async prunePublished(olderThanMs = 6 * 36e5, nowMs = Date.now()) {
     const cutoff = nowMs - Math.max(6e4, olderThanMs);
-    const cntRow = this.dbMgr.queryOne(
+    const cntRow = await this.dbMgr.queryOne(
       "SELECT COUNT(*) as cnt FROM outbox_events WHERE status = 'PUBLISHED' AND published_at IS NOT NULL AND published_at < ?",
-      [cutoff]
+      [cutoff],
+      "worker"
     );
-    const count = cntRow?.cnt || 0;
+    const count = Number(cntRow?.cnt || 0);
     if (count > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "DELETE FROM outbox_events WHERE status = 'PUBLISHED' AND published_at IS NOT NULL AND published_at < ?",
-        [cutoff]
+        [cutoff],
+        "worker"
       );
     }
     return count;
   }
-  getStats() {
-    const rows = this.dbMgr.query(
-      "SELECT status, COUNT(*) as cnt FROM outbox_events GROUP BY status"
+  async getStats() {
+    const rows = await this.dbMgr.query(
+      "SELECT status, COUNT(*) as cnt FROM outbox_events GROUP BY status",
+      [],
+      "worker"
     );
     const m = {};
     for (const r of rows) m[r.status] = Number(r.cnt || 0);
@@ -4224,11 +4833,13 @@ var MetricsCollector = class _MetricsCollector {
   getTelemetrySnapshot() {
     return this.eventLoopMonitor.sample();
   }
-  getHealth() {
+  async getHealth() {
     const telemetry = this.eventLoopMonitor.sample();
     let dbStatus = "healthy";
+    let pgSnapshot = null;
     try {
-      this.dbMgr.queryOne("SELECT 1");
+      await this.dbMgr.queryOne("SELECT 1");
+      pgSnapshot = await this.dbMgr.getPgMonitoringSnapshot();
     } catch {
       dbStatus = "unhealthy";
     }
@@ -4236,7 +4847,11 @@ var MetricsCollector = class _MetricsCollector {
     let queueStats = {};
     let outboxStats = {};
     try {
-      const heartbeats = this.heartbeatService.listHeartbeats();
+      const [heartbeats, qStats, oStats] = await Promise.all([
+        this.heartbeatService.listHeartbeats(),
+        this.jobQueue.getQueueStats(),
+        this.outboxService.getStats()
+      ]);
       const activeWorkers = heartbeats.filter((w) => w.status !== "STOPPED" && !w.isStale).length;
       const staleWorkers = heartbeats.filter((w) => w.isStale).length;
       workersSummary = {
@@ -4256,10 +4871,12 @@ var MetricsCollector = class _MetricsCollector {
           ageMs: w.ageMs
         }))
       };
-      queueStats = this.jobQueue.getQueueStats();
-      outboxStats = this.outboxService.getStats();
+      queueStats = qStats;
+      outboxStats = oStats;
     } catch {
     }
+    const poolStats = pgSnapshot?.poolStats || this.dbMgr.getPoolStats();
+    const slowQueries = pgSnapshot?.slowQueries || this.dbMgr.getRecentSlowQueries();
     return {
       status: dbStatus === "healthy" ? "UP" : "DOWN",
       serviceRole: this.serviceRole,
@@ -4267,6 +4884,20 @@ var MetricsCollector = class _MetricsCollector {
       uptimeSeconds: Math.floor((Date.now() - _MetricsCollector.startTime) / 1e3),
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       database: dbStatus,
+      postgresql: {
+        driver: poolStats.driver,
+        environment: poolStats.environment,
+        databaseName: poolStats.databaseName,
+        version: pgSnapshot?.pgVersion || "PostgreSQL 16",
+        activeConnections: pgSnapshot?.activeConnections ?? 1,
+        waitingLocks: pgSnapshot?.waitingLocks ?? 0,
+        criticalPool: poolStats.criticalPool,
+        workerPool: poolStats.workerPool,
+        metrics: poolStats.metrics,
+        recentSlowQueriesCount: slowQueries.length,
+        recentSlowQueries: slowQueries.slice(-5),
+        tableHealth: (pgSnapshot?.tableHealth || []).slice(0, 10)
+      },
       cpuPct: telemetry.cpuPct,
       eventLoop: {
         lagMeanMs: telemetry.eventLoopLagMeanMs,
@@ -4286,7 +4917,7 @@ var MetricsCollector = class _MetricsCollector {
   /**
    * Generates Prometheus exposition format (text/plain) metrics
    */
-  getPrometheusMetrics() {
+  async getPrometheusMetrics() {
     const lines = [];
     const uptime = Math.floor((Date.now() - _MetricsCollector.startTime) / 1e3);
     const telemetry = this.eventLoopMonitor.sample();
@@ -4305,34 +4936,65 @@ var MetricsCollector = class _MetricsCollector {
     lines.push("# HELP process_memory_rss_mb Resident set size memory in MB.");
     lines.push("# TYPE process_memory_rss_mb gauge");
     lines.push(`process_memory_rss_mb ${telemetry.memoryRssMb}`);
-    const ordersCount = this.dbMgr.queryOne("SELECT COUNT(*) as count FROM orders");
+    const now = Date.now();
+    const [ordersCount, tradesCount, openOrdersCount, ledgerCount, sessionsCount] = await Promise.all([
+      this.dbMgr.queryOne("SELECT COUNT(*) as count FROM orders").catch(() => null),
+      this.dbMgr.queryOne("SELECT COUNT(*) as count FROM trades").catch(() => null),
+      this.dbMgr.queryOne(`SELECT COUNT(*) as count FROM orders WHERE status IN ('NEW', 'PARTIALLY_FILLED')`).catch(() => null),
+      this.dbMgr.queryOne("SELECT COUNT(*) as count FROM ledger_transactions").catch(() => null),
+      this.dbMgr.queryOne(`SELECT COUNT(*) as count FROM user_sessions WHERE is_revoked = 0 AND expires_at > ?`, [now]).catch(() => null)
+    ]);
     lines.push("# HELP exchange_orders_total Total number of orders placed.");
     lines.push("# TYPE exchange_orders_total counter");
-    lines.push(`exchange_orders_total ${ordersCount?.count || 0}`);
-    const tradesCount = this.dbMgr.queryOne("SELECT COUNT(*) as count FROM trades");
+    lines.push(`exchange_orders_total ${Number(ordersCount?.count || 0)}`);
     lines.push("# HELP exchange_trades_total Total number of executed trades.");
     lines.push("# TYPE exchange_trades_total counter");
-    lines.push(`exchange_trades_total ${tradesCount?.count || 0}`);
-    const openOrdersCount = this.dbMgr.queryOne(
-      `SELECT COUNT(*) as count FROM orders WHERE status IN ('NEW', 'PARTIALLY_FILLED')`
-    );
+    lines.push(`exchange_trades_total ${Number(tradesCount?.count || 0)}`);
     lines.push("# HELP exchange_open_orders Total currently active open orders in matching book.");
     lines.push("# TYPE exchange_open_orders gauge");
-    lines.push(`exchange_open_orders ${openOrdersCount?.count || 0}`);
-    const ledgerCount = this.dbMgr.queryOne("SELECT COUNT(*) as count FROM ledger_transactions");
+    lines.push(`exchange_open_orders ${Number(openOrdersCount?.count || 0)}`);
     lines.push("# HELP exchange_ledger_transactions_total Total immutable ledger double-entry transactions.");
     lines.push("# TYPE exchange_ledger_transactions_total counter");
-    lines.push(`exchange_ledger_transactions_total ${ledgerCount?.count || 0}`);
-    const now = Date.now();
-    const sessionsCount = this.dbMgr.queryOne(
-      `SELECT COUNT(*) as count FROM user_sessions WHERE is_revoked = 0 AND expires_at > ?`,
-      [now]
-    );
+    lines.push(`exchange_ledger_transactions_total ${Number(ledgerCount?.count || 0)}`);
     lines.push("# HELP exchange_active_sessions Currently active user sessions.");
     lines.push("# TYPE exchange_active_sessions gauge");
-    lines.push(`exchange_active_sessions ${sessionsCount?.count || 0}`);
+    lines.push(`exchange_active_sessions ${Number(sessionsCount?.count || 0)}`);
     try {
-      const q = this.jobQueue.getQueueStats(now);
+      const pgSnap = await this.dbMgr.getPgMonitoringSnapshot();
+      const ps = pgSnap.poolStats;
+      lines.push("# HELP pg_pool_active Active checked-out PostgreSQL connections by lane.");
+      lines.push("# TYPE pg_pool_active gauge");
+      lines.push(`pg_pool_active{lane="critical"} ${ps.criticalPool.active}`);
+      lines.push(`pg_pool_active{lane="worker"} ${ps.workerPool.active}`);
+      lines.push("# HELP pg_pool_waiting Waiting callers in PostgreSQL pool queue by lane.");
+      lines.push("# TYPE pg_pool_waiting gauge");
+      lines.push(`pg_pool_waiting{lane="critical"} ${ps.criticalPool.waiting}`);
+      lines.push(`pg_pool_waiting{lane="worker"} ${ps.workerPool.waiting}`);
+      lines.push("# HELP pg_slow_queries_total Queries exceeding slow threshold.");
+      lines.push("# TYPE pg_slow_queries_total counter");
+      lines.push(`pg_slow_queries_total ${ps.metrics.slowQueriesCount}`);
+      lines.push("# HELP pg_deadlock_retries_total Total PostgreSQL deadlock retries (SQLSTATE 40P01).");
+      lines.push("# TYPE pg_deadlock_retries_total counter");
+      lines.push(`pg_deadlock_retries_total ${ps.metrics.deadlockRetriesCount}`);
+      lines.push("# HELP pg_serialization_retries_total Total PostgreSQL serialization retries (SQLSTATE 40001).");
+      lines.push("# TYPE pg_serialization_retries_total counter");
+      lines.push(`pg_serialization_retries_total ${ps.metrics.serializationRetriesCount}`);
+      lines.push("# HELP pg_tx_committed_total Committed PostgreSQL transactions.");
+      lines.push("# TYPE pg_tx_committed_total counter");
+      lines.push(`pg_tx_committed_total ${ps.metrics.txCommittedCount}`);
+      lines.push("# HELP pg_tx_rolled_back_total Rolled-back PostgreSQL transactions.");
+      lines.push("# TYPE pg_tx_rolled_back_total counter");
+      lines.push(`pg_tx_rolled_back_total ${ps.metrics.txRolledBackCount}`);
+      lines.push("# HELP pg_stat_activity_active Active connections in pg_stat_activity.");
+      lines.push("# TYPE pg_stat_activity_active gauge");
+      lines.push(`pg_stat_activity_active ${pgSnap.activeConnections}`);
+      lines.push("# HELP pg_stat_activity_waiting_locks Connections waiting on locks in pg_stat_activity.");
+      lines.push("# TYPE pg_stat_activity_waiting_locks gauge");
+      lines.push(`pg_stat_activity_waiting_locks ${pgSnap.waitingLocks}`);
+    } catch {
+    }
+    try {
+      const q = await this.jobQueue.getQueueStats(now);
       lines.push("# HELP bot_queue_active_depth Number of PENDING + CLAIMED + RUNNING bot jobs.");
       lines.push("# TYPE bot_queue_active_depth gauge");
       lines.push(`bot_queue_active_depth ${q.activeDepth}`);
@@ -4342,7 +5004,7 @@ var MetricsCollector = class _MetricsCollector {
       lines.push("# HELP bot_queue_utilization_pct Percentage of max bot queue capacity currently in use.");
       lines.push("# TYPE bot_queue_utilization_pct gauge");
       lines.push(`bot_queue_utilization_pct ${q.utilizationPct}`);
-      const workers = this.heartbeatService.listHeartbeats(now);
+      const workers = await this.heartbeatService.listHeartbeats(now);
       const activeWorkers = workers.filter((w) => w.status !== "STOPPED" && !w.isStale).length;
       const staleWorkers = workers.filter((w) => w.isStale).length;
       lines.push("# HELP worker_heartbeats_active Number of healthy active worker processes.");
@@ -4369,7 +5031,7 @@ import { Router as Router2 } from "express";
 // src/server/auth/authMiddleware.ts
 function createAuthMiddleware(authService) {
   return {
-    requireAuth: (req, res, next) => {
+    requireAuth: async (req, res, next) => {
       let token;
       const authHeader = req.headers.authorization;
       if (authHeader && authHeader.startsWith("Bearer ")) {
@@ -4382,7 +5044,7 @@ function createAuthMiddleware(authService) {
         return;
       }
       try {
-        const payload = authService.verifyAccessToken(token);
+        const payload = await authService.verifyAccessToken(token);
         req.user = payload;
         next();
       } catch (err) {
@@ -4425,13 +5087,13 @@ function createAuthMiddleware(authService) {
 
 // src/server/engine/listingService.ts
 var ListingService = class {
-  constructor(dbMgr, ledgerService, engineManager) {
+  constructor(dbMgr, ledgerService, _engineManager) {
     this.dbMgr = dbMgr;
     this.ledgerService = ledgerService;
-    this.engineManager = engineManager;
+    this._engineManager = _engineManager;
   }
-  getAllListings() {
-    const listings = this.dbMgr.query(`
+  async getAllListings() {
+    const listings = await this.dbMgr.query(`
       SELECT l.*, 
              s.timezone, s.scheduled_listing_at, s.mm_funding_opens_at, s.mm_setup_opens_at,
              s.trading_opens_at, s.deposit_opens_at, s.withdrawal_opens_at,
@@ -4454,14 +5116,15 @@ var ListingService = class {
         new_badge_expires_at: l.new_badge_expires_at,
         min_base_inventory: l.minimum_mm_base_inventory,
         min_quote_inventory: l.minimum_mm_quote_inventory,
-        target_spread_bps: Math.round((l.maximum_initial_spread_pct || 0.4) * 100),
+        target_spread_bps: Math.round((Number(l.maximum_initial_spread_pct) || 0.4) * 100),
         min_depth_levels: l.minimum_bid_depth || 5,
         schedule_version: l.schedule_version || 1
       }
     }));
   }
-  getListingById(id) {
-    const listing = this.dbMgr.queryOne(`
+  async getListingById(id) {
+    const listing = await this.dbMgr.queryOne(
+      `
       SELECT l.*, 
              s.timezone, s.scheduled_listing_at, s.mm_funding_opens_at, s.mm_setup_opens_at,
              s.trading_opens_at, s.deposit_opens_at, s.withdrawal_opens_at,
@@ -4471,11 +5134,14 @@ var ListingService = class {
       FROM listings l
       LEFT JOIN listing_schedules s ON l.id = s.listing_id
       WHERE l.id = ?
-    `, [id]);
+    `,
+      [id]
+    );
     if (!listing) return null;
-    const events = this.dbMgr.query(`
-      SELECT * FROM listing_events WHERE listing_id = ? ORDER BY timestamp DESC
-    `, [id]);
+    const events = await this.dbMgr.query(
+      `SELECT * FROM listing_events WHERE listing_id = ? ORDER BY timestamp DESC`,
+      [id]
+    );
     return {
       ...listing,
       audit_trail: events,
@@ -4489,13 +5155,13 @@ var ListingService = class {
         new_badge_expires_at: listing.new_badge_expires_at,
         min_base_inventory: listing.minimum_mm_base_inventory,
         min_quote_inventory: listing.minimum_mm_quote_inventory,
-        target_spread_bps: Math.round((listing.maximum_initial_spread_pct || 0.4) * 100),
+        target_spread_bps: Math.round((Number(listing.maximum_initial_spread_pct) || 0.4) * 100),
         min_depth_levels: listing.minimum_bid_depth || 5,
         schedule_version: listing.schedule_version || 1
       }
     };
   }
-  createMarketPairDraft(params) {
+  async createMarketPairDraft(params) {
     const base = params.baseAsset.trim().toUpperCase();
     const quote = params.quoteAsset.trim().toUpperCase();
     const symbol = `${base}/${quote}`;
@@ -4505,15 +5171,15 @@ var ListingService = class {
     if (base === quote) {
       throw new Error("Base and quote asset cannot be the same asset.");
     }
-    const existing = this.dbMgr.queryOne("SELECT id FROM market_pairs WHERE id = ?", [symbol]);
+    const existing = await this.dbMgr.queryOne("SELECT id FROM market_pairs WHERE id = ?", [symbol]);
     if (existing) {
       throw new Error(`Market pair ${symbol} already exists.`);
     }
     const now = Date.now();
     const listingId = `list_${base.toLowerCase()}_${Date.now()}`;
     const initialPrice = params.initialPrice || 1e4;
-    this.dbMgr.transaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.transaction(async () => {
+      await this.dbMgr.execute(
         `INSERT INTO market_pairs (
           id, base_asset, quote_asset, base_precision, quote_precision, min_order_size,
           maker_fee_bps, taker_fee_bps, is_active, trading_status
@@ -4529,7 +5195,7 @@ var ListingService = class {
           params.takerFeeBps ?? 15
         ]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listings (
           id, market_id, status, mm_phase, trading_status, deposit_status, withdrawal_status,
           public_visibility, assigned_mm_account, initial_price, price_precision, amount_precision,
@@ -4550,7 +5216,7 @@ var ListingService = class {
           now
         ]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listing_events (
           id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version, metadata_json
         ) VALUES (?, ?, 'MARKET_PAIR_CREATED', 'NONE', 'DRAFT', ?, ?, 1, ?)`,
@@ -4565,29 +5231,38 @@ var ListingService = class {
     });
     return this.getListingById(listingId);
   }
-  reviewListing(listingId, action, reviewerId, reason) {
-    const listing = this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ?", [listingId]);
-    if (!listing) throw new Error("Listing not found");
-    const from = listing.status;
-    let target = from;
-    if (action === "submit") {
-      if (from !== "DRAFT") throw new Error(`Cannot submit listing from ${from}`);
-      target = "UNDER_REVIEW";
-    } else if (action === "approve") {
-      if (from !== "UNDER_REVIEW") throw new Error(`Cannot approve listing from ${from}`);
-      target = "APPROVED";
-    } else if (action === "reject") {
-      target = "CANCELLED";
-    } else if (action === "draft") {
-      target = "DRAFT";
-    }
+  async reviewListing(listingId, action, reviewerId, reason) {
     const now = Date.now();
-    this.dbMgr.transaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.transaction(async () => {
+      const listing = await this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ? FOR UPDATE", [
+        listingId
+      ]);
+      if (!listing) throw new Error("Listing not found");
+      const from = listing.status;
+      let target = from;
+      if (action === "submit") {
+        if (from !== "DRAFT") throw new Error(`Cannot submit listing from ${from}`);
+        target = "UNDER_REVIEW";
+      } else if (action === "approve") {
+        if (from !== "UNDER_REVIEW") throw new Error(`Cannot approve listing from ${from}`);
+        target = "APPROVED";
+      } else if (action === "reject") {
+        target = "CANCELLED";
+      } else if (action === "draft") {
+        target = "DRAFT";
+      }
+      await this.dbMgr.execute(
         `UPDATE listings SET status = ?, approved_by = ?, approved_at = ?, review_notes = ?, version = version + 1, updated_at = ? WHERE id = ?`,
-        [target, action === "approve" ? reviewerId : listing.approved_by, action === "approve" ? now : listing.approved_at, reason || listing.review_notes, now, listingId]
+        [
+          target,
+          action === "approve" ? reviewerId : listing.approved_by,
+          action === "approve" ? now : listing.approved_at,
+          reason || listing.review_notes,
+          now,
+          listingId
+        ]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listing_events (
           id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version, metadata_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -4606,13 +5281,7 @@ var ListingService = class {
     });
     return this.getListingById(listingId);
   }
-  scheduleListing(listingId, params) {
-    const listing = this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ?", [listingId]);
-    if (!listing) throw new Error("Listing not found");
-    if (listing.status !== "APPROVED" && listing.status !== "SCHEDULED" && listing.status !== "POSTPONED") {
-      throw new Error(`Cannot schedule listing with status ${listing.status}. Must be APPROVED first.`);
-    }
-    const now = Date.now();
+  async scheduleListing(listingId, params) {
     if (params.mmFundingOpensAt > params.tradingOpensAt) {
       throw new Error("MM funding open time must be before or equal to trading open time.");
     }
@@ -4622,12 +5291,22 @@ var ListingService = class {
     if (params.mmSetupOpensAt > params.tradingOpensAt) {
       throw new Error("MM setup open time cannot be after trading open time.");
     }
+    const now = Date.now();
     const scheduleId = `sch_${listingId}`;
     const tz = params.timezone || "Asia/Jakarta";
     const badgeExpiry = params.newBadgeExpiresAt || params.tradingOpensAt + 864e5 * 3;
-    this.dbMgr.transaction(() => {
-      this.dbMgr.execute(`DELETE FROM listing_schedules WHERE listing_id = ?`, [listingId]);
-      this.dbMgr.execute(
+    await this.dbMgr.transaction(async () => {
+      const listing = await this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ? FOR UPDATE", [
+        listingId
+      ]);
+      if (!listing) throw new Error("Listing not found");
+      if (listing.status !== "APPROVED" && listing.status !== "SCHEDULED" && listing.status !== "POSTPONED") {
+        throw new Error(
+          `Cannot schedule listing with status ${listing.status}. Must be APPROVED first.`
+        );
+      }
+      await this.dbMgr.execute(`DELETE FROM listing_schedules WHERE listing_id = ?`, [listingId]);
+      await this.dbMgr.execute(
         `INSERT INTO listing_schedules (
           id, listing_id, market_id, timezone, scheduled_listing_at, mm_funding_opens_at,
           mm_setup_opens_at, trading_opens_at, new_badge_expires_at, deposit_opens_at,
@@ -4659,11 +5338,11 @@ var ListingService = class {
           params.reason || ""
         ]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE listings SET status = 'SCHEDULED', public_visibility = 'UPCOMING', scheduled_at = ?, new_badge_expires_at = ?, version = version + 1, updated_at = ? WHERE id = ?`,
         [params.scheduledListingAt, badgeExpiry, now, listingId]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listing_events (
           id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version, metadata_json
         ) VALUES (?, ?, 'LISTING_SCHEDULED', ?, 'SCHEDULED', ?, ?, ?, ?)`,
@@ -4680,36 +5359,41 @@ var ListingService = class {
     });
     return this.getListingById(listingId);
   }
-  allocateTreasuryFunding(listingId, asset, amount, actorId, idempotencyKey) {
-    const listing = this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ?", [listingId]);
+  async allocateTreasuryFunding(listingId, asset, amount, actorId, idempotencyKey) {
+    const listing = await this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ?", [
+      listingId
+    ]);
     if (!listing) throw new Error("Listing not found");
     const targetAccount = listing.assigned_mm_account || "usr_mm_01";
     const sourceAccount = "sys_treasury";
     const now = Date.now();
-    const existingAlloc = this.dbMgr.queryOne("SELECT id FROM inventory_allocations WHERE idempotency_key = ?", [idempotencyKey]);
+    const existingAlloc = await this.dbMgr.queryOne(
+      "SELECT id FROM inventory_allocations WHERE idempotency_key = ?",
+      [idempotencyKey]
+    );
     if (existingAlloc) {
       throw new Error(`Allocation with key ${idempotencyKey} has already been processed.`);
     }
     let txId = "";
-    this.dbMgr.transaction(() => {
-      const tx = this.ledgerService.transfer(
+    await this.dbMgr.transaction(async () => {
+      const tx = await this.ledgerService.transfer(
         sourceAccount,
         targetAccount,
         asset,
         amount,
         idempotencyKey,
-        `MM Treasury Capital Allocation for ${listing.market_id}`,
-        actorId
+        "MM_TREASURY_ALLOCATION",
+        `MM Treasury Capital Allocation for ${listing.market_id} by ${actorId}`
       );
       txId = tx.id;
       const allocId = `alloc_${now}_${Math.random().toString(36).slice(2, 6)}`;
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO inventory_allocations (
           id, listing_id, source_account, target_account, asset, amount, actor_id, idempotency_key, tx_id, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [allocId, listingId, sourceAccount, targetAccount, asset, amount, actorId, idempotencyKey, txId, now]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listing_events (
           id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version, metadata_json
         ) VALUES (?, ?, 'MM_TREASURY_ALLOCATED', ?, ?, ?, ?, ?, ?)`,
@@ -4727,18 +5411,20 @@ var ListingService = class {
     });
     return { success: true, txId };
   }
-  toggleFeatureAccess(listingId, feature, status, actorId) {
-    const listing = this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ?", [listingId]);
-    if (!listing) throw new Error("Listing not found");
+  async toggleFeatureAccess(listingId, feature, status, actorId) {
     const col = feature === "deposit" ? "deposit_status" : "withdrawal_status";
-    const prev = listing[col];
     const now = Date.now();
-    this.dbMgr.transaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.transaction(async () => {
+      const listing = await this.dbMgr.queryOne("SELECT * FROM listings WHERE id = ? FOR UPDATE", [
+        listingId
+      ]);
+      if (!listing) throw new Error("Listing not found");
+      const prev = listing[col];
+      await this.dbMgr.execute(
         `UPDATE listings SET ${col} = ?, version = version + 1, updated_at = ? WHERE id = ?`,
         [status, now, listingId]
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO listing_events (
           id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version, metadata_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -4757,20 +5443,20 @@ var ListingService = class {
     });
     return this.getListingById(listingId);
   }
-  reconcileSchedules(currentTime = Date.now()) {
-    const listings = this.getAllListings();
+  async reconcileSchedules(currentTime = Date.now()) {
+    const listings = await this.getAllListings();
     const transitions = [];
     for (const l of listings) {
       if (l.status === "COMPLETED" || l.status === "CANCELLED") continue;
       const sch = l.schedule;
       if (!sch) continue;
       if (l.status === "SCHEDULED" && currentTime >= sch.mm_funding_opens_at && currentTime < sch.public_trading_opens_at) {
-        this.dbMgr.transaction(() => {
-          this.dbMgr.execute(
+        await this.dbMgr.transaction(async () => {
+          await this.dbMgr.execute(
             `UPDATE listings SET status = 'PREPARING', mm_phase = 'FUNDING_OPEN', trading_status = 'PREPARATION_ONLY', version = version + 1, updated_at = ? WHERE id = ?`,
             [currentTime, l.id]
           );
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `INSERT INTO listing_events (id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version)
              VALUES (?, ?, 'TRANSITION_TO_PREPARING', 'SCHEDULED', 'PREPARING', 'system_scheduler', ?, ?)`,
             [`evt_${currentTime}_${Math.random().toString(36).slice(2, 6)}`, l.id, currentTime, l.version + 1]
@@ -4779,9 +5465,12 @@ var ListingService = class {
         transitions.push({ listingId: l.id, action: "TRANSITION_TO_PREPARING" });
       }
       if (currentTime >= sch.deposit_opens_at && l.deposit_status === "CLOSED") {
-        this.dbMgr.transaction(() => {
-          this.dbMgr.execute(`UPDATE listings SET deposit_status = 'OPEN', version = version + 1, updated_at = ? WHERE id = ?`, [currentTime, l.id]);
-          this.dbMgr.execute(
+        await this.dbMgr.transaction(async () => {
+          await this.dbMgr.execute(
+            `UPDATE listings SET deposit_status = 'OPEN', version = version + 1, updated_at = ? WHERE id = ?`,
+            [currentTime, l.id]
+          );
+          await this.dbMgr.execute(
             `INSERT INTO listing_events (id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version)
              VALUES (?, ?, 'DEPOSIT_AUTO_OPENED', 'CLOSED', 'OPEN', 'system_scheduler', ?, ?)`,
             [`evt_${currentTime}_${Math.random().toString(36).slice(2, 6)}`, l.id, currentTime, l.version + 1]
@@ -4790,9 +5479,12 @@ var ListingService = class {
         transitions.push({ listingId: l.id, action: "DEPOSIT_AUTO_OPENED" });
       }
       if (currentTime >= sch.withdrawal_opens_at && l.withdrawal_status === "CLOSED") {
-        this.dbMgr.transaction(() => {
-          this.dbMgr.execute(`UPDATE listings SET withdrawal_status = 'OPEN', version = version + 1, updated_at = ? WHERE id = ?`, [currentTime, l.id]);
-          this.dbMgr.execute(
+        await this.dbMgr.transaction(async () => {
+          await this.dbMgr.execute(
+            `UPDATE listings SET withdrawal_status = 'OPEN', version = version + 1, updated_at = ? WHERE id = ?`,
+            [currentTime, l.id]
+          );
+          await this.dbMgr.execute(
             `INSERT INTO listing_events (id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version)
              VALUES (?, ?, 'WITHDRAWAL_AUTO_OPENED', 'CLOSED', 'OPEN', 'system_scheduler', ?, ?)`,
             [`evt_${currentTime}_${Math.random().toString(36).slice(2, 6)}`, l.id, currentTime, l.version + 1]
@@ -4801,16 +5493,16 @@ var ListingService = class {
         transitions.push({ listingId: l.id, action: "WITHDRAWAL_AUTO_OPENED" });
       }
       if ((l.status === "SCHEDULED" || l.status === "PREPARING") && currentTime >= sch.public_trading_opens_at) {
-        this.dbMgr.transaction(() => {
-          this.dbMgr.execute(
+        await this.dbMgr.transaction(async () => {
+          await this.dbMgr.execute(
             `UPDATE listings SET status = 'LIVE', mm_phase = 'READY', trading_status = 'OPEN', public_visibility = 'LIVE', actual_launch_at = ?, version = version + 1, updated_at = ? WHERE id = ?`,
             [currentTime, currentTime, l.id]
           );
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `UPDATE market_pairs SET is_active = 1, trading_status = 'OPEN' WHERE id = ?`,
             [l.market_id]
           );
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `INSERT INTO listing_events (id, listing_id, event_type, previous_state, new_state, actor_id, timestamp, schedule_version)
              VALUES (?, ?, 'MARKET_LAUNCHED_LIVE', ?, 'LIVE', 'system_scheduler', ?, ?)`,
             [`evt_${currentTime}_${Math.random().toString(36).slice(2, 6)}`, l.id, l.status, currentTime, l.version + 1]
@@ -6302,20 +6994,22 @@ var MMBotWorker = class {
   }
   async executeSingleBot(botId) {
     if (this.isDraining) return;
-    const row = this.dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId]);
+    const row = await this.dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId], "worker");
     if (!row) return;
     const bot = this.hydrateBot(row);
     if (bot.status !== "RUNNING" || bot.riskProfile?.killSwitchActive) {
       const normalizedPair = bot.targetMarketSymbol.replace("_", "/");
-      const pairRow = this.dbMgr.queryOne(
-        'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+      const pairRow = await this.dbMgr.queryOne(
+        "SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol],
+        "worker"
       );
       if (pairRow) {
         await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?",
-          [Date.now(), bot.id]
+          [Date.now(), bot.id],
+          "worker"
         );
       }
       return;
@@ -6327,7 +7021,7 @@ var MMBotWorker = class {
   }
   async executeCycle() {
     if (!this.isRunning) return;
-    const allRows = this.dbMgr.query("SELECT * FROM mm_bots");
+    const allRows = await this.dbMgr.query("SELECT * FROM mm_bots", [], "worker");
     if (!allRows || allRows.length === 0) return;
     for (const row of allRows) {
       try {
@@ -6335,15 +7029,17 @@ var MMBotWorker = class {
         if (bot.status !== "RUNNING" || bot.riskProfile?.killSwitchActive) {
           if (this.botActiveOrderIds.has(bot.id) || (bot.activeOpenOrdersCount || 0) > 0) {
             const normalizedPair = bot.targetMarketSymbol.replace("_", "/");
-            const pairRow = this.dbMgr.queryOne(
-              'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-              [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+            const pairRow = await this.dbMgr.queryOne(
+              "SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+              [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol],
+              "worker"
             );
             if (pairRow) {
               await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
-              this.dbMgr.execute(
+              await this.dbMgr.execute(
                 "UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?",
-                [Date.now(), bot.id]
+                [Date.now(), bot.id],
+                "worker"
               );
             }
           }
@@ -6353,9 +7049,10 @@ var MMBotWorker = class {
       } catch (err) {
         console.error(`[MMBotWorker] Error processing bot ${row.id}:`, err);
         try {
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
-            [err?.message || "Worker execution error", Date.now(), row.id]
+            [err?.message || "Worker execution error", Date.now(), row.id],
+            "worker"
           );
         } catch {
         }
@@ -6383,22 +7080,22 @@ var MMBotWorker = class {
       depthConfig: parseJson(row.depth_config_json || row.depth_config),
       riskProfile: parseJson(row.risk_profile_json || row.risk_profile),
       status: row.status,
-      dryRun: Boolean(row.dry_run),
-      minRepriceIntervalMs: row.min_reprice_interval_ms ?? 2e3,
-      minPriceChangeBps: row.min_price_change_bps ?? 10,
-      targetSpreadBps: row.target_spread_bps ?? 20,
-      activeOpenOrdersCount: row.active_open_orders_count ?? row.active_orders_count ?? 0,
-      totalBidExposure: row.total_bid_exposure ?? 0,
-      totalAskExposure: row.total_ask_exposure ?? 0,
-      currentBaseInventory: row.current_base_inventory ?? row.current_inventory_base ?? 0,
-      currentQuoteInventory: row.current_quote_inventory ?? row.current_inventory_quote ?? 0,
-      realizedPnl: row.realized_pnl ?? 0,
-      unrealizedPnl: row.unrealized_pnl ?? 0,
-      dailyTurnover: row.daily_turnover ?? 0,
-      version: row.version || 1,
+      dryRun: Boolean(Number(row.dry_run)),
+      minRepriceIntervalMs: Number(row.min_reprice_interval_ms ?? 2e3),
+      minPriceChangeBps: Number(row.min_price_change_bps ?? 10),
+      targetSpreadBps: Number(row.target_spread_bps ?? 20),
+      activeOpenOrdersCount: Number(row.active_open_orders_count ?? row.active_orders_count ?? 0),
+      totalBidExposure: Number(row.total_bid_exposure ?? 0),
+      totalAskExposure: Number(row.total_ask_exposure ?? 0),
+      currentBaseInventory: Number(row.current_base_inventory ?? row.current_inventory_base ?? 0),
+      currentQuoteInventory: Number(row.current_quote_inventory ?? row.current_inventory_quote ?? 0),
+      realizedPnl: Number(row.realized_pnl ?? 0),
+      unrealizedPnl: Number(row.unrealized_pnl ?? 0),
+      dailyTurnover: Number(row.daily_turnover ?? 0),
+      version: Number(row.version || 1),
       createdBy: row.created_by || "admin",
-      createdAt: row.created_at || Date.now(),
-      updatedAt: row.updated_at || Date.now()
+      createdAt: Number(row.created_at || Date.now()),
+      updatedAt: Number(row.updated_at || Date.now())
     };
   }
   async processBot(bot) {
@@ -6416,21 +7113,24 @@ var MMBotWorker = class {
     const refAgg = this.priceAggregator.getAggregatedPrice(refSymbol);
     const refCurrent = resolveReferencePriceFromAggregate(refAgg, refProvider);
     if (!refAgg || refCurrent <= 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
-        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id]
+        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id],
+        "worker"
       );
       return;
     }
     const targetSymbolNormalized = bot.targetMarketSymbol.replace("_", "/");
-    const pairRow = this.dbMgr.queryOne(
-      'SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-      [bot.targetMarketSymbol, targetSymbolNormalized, bot.targetMarketSymbol]
+    const pairRow = await this.dbMgr.queryOne(
+      "SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+      [bot.targetMarketSymbol, targetSymbolNormalized, bot.targetMarketSymbol],
+      "worker"
     );
-    if (!pairRow || !pairRow.is_active) {
-      this.dbMgr.execute(
+    if (!pairRow || !Number(pairRow.is_active)) {
+      await this.dbMgr.execute(
         "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
-        [`Market pair ${bot.targetMarketSymbol} inactive or missing`, now, bot.id]
+        [`Market pair ${bot.targetMarketSymbol} inactive or missing`, now, bot.id],
+        "worker"
       );
       return;
     }
@@ -6440,8 +7140,8 @@ var MMBotWorker = class {
     }
     const basePrec = pairRow.base_precision !== void 0 && pairRow.base_precision !== null ? Number(pairRow.base_precision) : 8;
     const quotePrec = pairRow.quote_precision !== void 0 && pairRow.quote_precision !== null ? Number(pairRow.quote_precision) : 0;
-    const baseBalRec = this.ledger.getBalance(bot.accountId, pairRow.base_asset);
-    const quoteBalRec = this.ledger.getBalance(bot.accountId, pairRow.quote_asset);
+    const baseBalRec = await this.ledger.getBalance(bot.accountId, pairRow.base_asset);
+    const quoteBalRec = await this.ledger.getBalance(bot.accountId, pairRow.quote_asset);
     let remainingBaseBalance = (baseBalRec?.available || 0) / Math.pow(10, basePrec);
     let remainingQuoteBalance = (quoteBalRec?.available || 0) / Math.pow(10, quotePrec);
     const maxInventoryBase = bot.riskProfile?.maxInventoryBase ?? 1e3;
@@ -6449,7 +7149,7 @@ var MMBotWorker = class {
       bot,
       refCurrent,
       fxRateIdr: fxRate.usdtIdrRate || 16250,
-      pairLastPrice: pairRow.last_price || 1e9,
+      pairLastPrice: Number(pairRow.last_price) || 1e9,
       amountDecimals: basePrec,
       priceDecimals: quotePrec,
       deterministic: false
@@ -6460,9 +7160,10 @@ var MMBotWorker = class {
     let totalAskPlacedValue = 0;
     let lastError = ladder.warning || null;
     if (bot.dryRun) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "UPDATE mm_bots SET last_repriced_at = ?, error_message = ?, updated_at = ? WHERE id = ?",
-        [now, lastError, now, bot.id]
+        [now, lastError, now, bot.id],
+        "worker"
       );
       return;
     }
@@ -6474,7 +7175,7 @@ var MMBotWorker = class {
         break;
       }
       const atomicAmount = Math.round(bidLevel.quantity * Math.pow(10, basePrec));
-      if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+      if (atomicAmount < (Number(pairRow.min_order_size) || 1)) continue;
       try {
         const orderResult = await this.engineManager.submitOrder(pairRow.id, {
           userId: bot.accountId,
@@ -6498,7 +7199,7 @@ var MMBotWorker = class {
         break;
       }
       const atomicAmount = Math.round(askLevel.quantity * Math.pow(10, basePrec));
-      if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+      if (atomicAmount < (Number(pairRow.min_order_size) || 1)) continue;
       try {
         const orderResult = await this.engineManager.submitOrder(pairRow.id, {
           userId: bot.accountId,
@@ -6525,11 +7226,12 @@ var MMBotWorker = class {
     for (const oid of newOrdersPlaced) {
       activeSet.add(oid);
     }
-    const activeRow = this.dbMgr.queryOne(
+    const activeRow = await this.dbMgr.queryOne(
       "SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
-      [bot.accountId, pairRow.id]
+      [bot.accountId, pairRow.id],
+      "worker"
     );
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE mm_bots
        SET active_open_orders_count = ?,
            total_bid_exposure = ?,
@@ -6541,7 +7243,7 @@ var MMBotWorker = class {
            updated_at = ?
        WHERE id = ?`,
       [
-        activeRow ? activeRow.cnt : activeSet.size,
+        activeRow ? Number(activeRow.cnt) : activeSet.size,
         Math.round(totalBidPlacedValue),
         Math.round(totalAskPlacedValue),
         remainingBaseBalance,
@@ -6550,13 +7252,15 @@ var MMBotWorker = class {
         lastError,
         now,
         bot.id
-      ]
+      ],
+      "worker"
     );
   }
   async cancelExistingBotOrders(botId, userId, pairId) {
-    const existingOrders = this.dbMgr.query(
+    const existingOrders = await this.dbMgr.query(
       "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
-      [userId, pairId]
+      [userId, pairId],
+      "worker"
     );
     let cancelled = 0;
     for (const ord of existingOrders) {
@@ -6572,7 +7276,7 @@ var MMBotWorker = class {
 };
 
 // src/server/services/bots/VolumeExecutionV2Service.ts
-import crypto11 from "node:crypto";
+import crypto12 from "node:crypto";
 
 // src/server/ledger/PrecisionMath.ts
 var POW10_CACHE = /* @__PURE__ */ new Map();
@@ -6866,9 +7570,9 @@ var VolumeExecutionV2Service = class {
     if (bot.owner_id === actor.userId) return;
     throw new Error("Forbidden: Insufficient privileges to modify this volume bot");
   }
-  assertAccountExists(accountId, executionMode) {
+  async assertAccountExists(accountId, executionMode) {
     if (executionMode === "SIMULATION") return;
-    const user = this.dbMgr.queryOne("SELECT id, status FROM users WHERE id = ?", [accountId]);
+    const user = await this.dbMgr.queryOne("SELECT id, status FROM users WHERE id = ?", [accountId], "worker");
     if (!user) {
       throw new Error(`Execution account "${accountId}" does not exist for LIVE execution`);
     }
@@ -6883,7 +7587,7 @@ var VolumeExecutionV2Service = class {
     }
     return this.engineManager.getPairConfig(resolved);
   }
-  normalizeAndValidateConfig(raw, actor) {
+  async normalizeAndValidateConfig(raw, actor) {
     if (!raw.pairId) throw new Error("pairId is required");
     const pair = this.getPairConfigStrict(raw.pairId);
     const environment = ["DEMO", "SANDBOX", "STAGING", "PRODUCTION"].includes(
@@ -6894,7 +7598,7 @@ var VolumeExecutionV2Service = class {
       throw new Error("Forbidden: Only admin or market_maker can configure PRODUCTION bots");
     }
     const accountId = (raw.accountId || (actor.role === "admin" ? "usr_mm_01" : actor.userId)).trim();
-    this.assertAccountExists(accountId, executionMode);
+    await this.assertAccountExists(accountId, executionMode);
     const executionSide = raw.executionSide === "SELL" ? "SELL" : "BUY";
     const validStrategies = [
       "TWAP",
@@ -7006,15 +7710,15 @@ var VolumeExecutionV2Service = class {
   // =========================================================================
   // CRUD, LIFECYCLE, CLONE, MIGRATION & VERSION ROLLBACK
   // =========================================================================
-  createBot(rawConfig, actor, options) {
-    const { config, pair, targetQtyAtomic } = this.normalizeAndValidateConfig(rawConfig, actor);
-    const botId = `vbot_${Date.now()}_${crypto11.randomBytes(4).toString("hex")}`;
+  async createBot(rawConfig, actor, options) {
+    const { config, pair, targetQtyAtomic } = await this.normalizeAndValidateConfig(rawConfig, actor);
+    const botId = `vbot_${Date.now()}_${crypto12.randomBytes(4).toString("hex")}`;
     const now = Date.now();
     const status = options?.deploy ? "READY" : "DRAFT";
     const checkpoint = defaultCheckpoint();
     const riskState = defaultRiskState();
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      await this.dbMgr.execute(
         `INSERT INTO volume_bots (
           id, name, owner_id, account_id, pair_id, environment, execution_mode, execution_side,
           strategy, status, enabled, config_version, config_json, target_qty_atomic, remaining_qty_atomic,
@@ -7042,35 +7746,36 @@ var VolumeExecutionV2Service = class {
           options?.migratedFromLegacyId || null,
           now,
           now
-        ]
+        ],
+        "worker"
       );
-      this.saveConfigVersionSnapshot(botId, 1, config, actor.userId, options?.migratedFromLegacyId ? "MIGRATED_FROM_LEGACY" : "INITIAL_CREATE");
-      this.insertLog(botId, config.executionMode, "INFO", "BOT_CREATED", `Volume Bot "${config.botName}" created on ${pair.id} (${config.executionMode}/${config.environment})`, {
+      await this.saveConfigVersionSnapshot(botId, 1, config, actor.userId, options?.migratedFromLegacyId ? "MIGRATED_FROM_LEGACY" : "INITIAL_CREATE");
+      await this.insertLog(botId, config.executionMode, "INFO", "BOT_CREATED", `Volume Bot "${config.botName}" created on ${pair.id} (${config.executionMode}/${config.environment})`, {
         strategy: config.strategy,
         targetVolume: config.targetVolume
       });
-    });
+    }, { lane: "worker" });
     return this.getBotById(botId, actor);
   }
-  updateBot(botId, rawConfig, actor) {
-    const row = this.getRowStrict(botId);
+  async updateBot(botId, rawConfig, actor) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === "RUNNING") {
       throw new Error("Pause or stop the bot before editing configuration");
     }
     const existingConfig = this.parseConfig(row);
     const merged = { ...existingConfig, ...rawConfig };
-    const { config, pair, targetQtyAtomic } = this.normalizeAndValidateConfig(merged, actor);
+    const { config, pair, targetQtyAtomic } = await this.normalizeAndValidateConfig(merged, actor);
     const executedQtyAtomic = PrecisionMath.safeBigInt(row.executed_qty_atomic);
     const remainingQtyAtomic = targetQtyAtomic > executedQtyAtomic ? targetQtyAtomic - executedQtyAtomic : 0n;
-    const nextVersion = row.config_version + 1;
+    const nextVersion = Number(row.config_version) + 1;
     const now = Date.now();
     let nextStatus = row.status;
     if (row.status === "COMPLETED" && remainingQtyAtomic > 0n) {
       nextStatus = "READY";
     }
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      await this.dbMgr.execute(
         `UPDATE volume_bots
          SET name = ?, account_id = ?, pair_id = ?, environment = ?, execution_mode = ?,
              execution_side = ?, strategy = ?, status = ?, config_version = ?, config_json = ?,
@@ -7091,57 +7796,60 @@ var VolumeExecutionV2Service = class {
           remainingQtyAtomic.toString(),
           now,
           botId
-        ]
+        ],
+        "worker"
       );
-      this.saveConfigVersionSnapshot(botId, nextVersion, config, actor.userId, "CONFIG_UPDATED");
-      this.insertLog(botId, config.executionMode, "INFO", "BOT_CONFIG_UPDATED", `Configuration updated to v${nextVersion}`, {
+      await this.saveConfigVersionSnapshot(botId, nextVersion, config, actor.userId, "CONFIG_UPDATED");
+      await this.insertLog(botId, config.executionMode, "INFO", "BOT_CONFIG_UPDATED", `Configuration updated to v${nextVersion}`, {
         strategy: config.strategy,
         targetVolume: config.targetVolume
       });
-    });
+    }, { lane: "worker" });
     return this.getBotById(botId, actor);
   }
-  rollbackBotConfig(botId, targetVersion, actor) {
-    const row = this.getRowStrict(botId);
+  async rollbackBotConfig(botId, targetVersion, actor) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === "RUNNING") {
       throw new Error("Pause or stop the bot before rolling back configuration");
     }
-    const snap = this.dbMgr.queryOne(
+    const snap = await this.dbMgr.queryOne(
       "SELECT config_json FROM volume_bot_config_versions WHERE bot_id = ? AND config_version = ?",
-      [botId, targetVersion]
+      [botId, targetVersion],
+      "worker"
     );
     if (!snap) {
       throw new Error(`Configuration version v${targetVersion} not found for bot ${botId}`);
     }
     const parsed = JSON.parse(snap.config_json);
-    const updated = this.updateBot(botId, parsed, actor);
-    this.insertLog(botId, updated.executionMode, "WARN", "CONFIG_ROLLBACK", `Rolled back configuration from snapshot v${targetVersion}`, {
+    const updated = await this.updateBot(botId, parsed, actor);
+    await this.insertLog(botId, updated.executionMode, "WARN", "CONFIG_ROLLBACK", `Rolled back configuration from snapshot v${targetVersion}`, {
       restoredVersion: targetVersion,
       newVersion: updated.configVersion
     });
     return updated;
   }
-  deployBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+  async deployBot(botId, actor) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === "RUNNING") {
       throw new Error("Bot is already RUNNING");
     }
     const config = this.parseConfig(row);
-    this.assertAccountExists(row.account_id, row.execution_mode);
-    this.dbMgr.execute(
+    await this.assertAccountExists(row.account_id, row.execution_mode);
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'READY', emergency_stopped = 0, last_error = NULL, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      "worker"
     );
-    this.insertLog(botId, config.executionMode, "INFO", "BOT_DEPLOYED", `Bot deployed and ready on ${row.pair_id}`);
+    await this.insertLog(botId, config.executionMode, "INFO", "BOT_DEPLOYED", `Bot deployed and ready on ${row.pair_id}`);
     return this.getBotById(botId, actor);
   }
   async startBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     const config = this.parseConfig(row);
-    this.assertAccountExists(row.account_id, row.execution_mode);
+    await this.assertAccountExists(row.account_id, row.execution_mode);
     const remaining = PrecisionMath.safeBigInt(row.remaining_qty_atomic);
     if (config.autoStopOnTarget && remaining <= 0n) {
       throw new Error("Target volume is already completed. Increase targetVolume or clone bot to start again.");
@@ -7155,29 +7863,31 @@ var VolumeExecutionV2Service = class {
     checkpoint.consecutiveFailures = 0;
     checkpoint.nextScheduledAt = 0;
     checkpoint.lastActionReason = "STARTED";
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots
        SET status = 'RUNNING', enabled = 1, emergency_stopped = 0, last_error = NULL,
            checkpoint_json = ?, risk_state_json = ?, updated_at = ?
        WHERE id = ?`,
-      [JSON.stringify(checkpoint), JSON.stringify(riskState), Date.now(), botId]
+      [JSON.stringify(checkpoint), JSON.stringify(riskState), Date.now(), botId],
+      "worker"
     );
-    this.insertLog(botId, config.executionMode, "INFO", "BOT_STARTED", `Bot started in ${config.executionMode} mode (${config.strategy})`);
+    await this.insertLog(botId, config.executionMode, "INFO", "BOT_STARTED", `Bot started in ${config.executionMode} mode (${config.strategy})`);
     return this.getBotById(botId, actor);
   }
   async pauseBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, "BOT_PAUSED");
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      "worker"
     );
-    this.insertLog(botId, row.execution_mode, "INFO", "BOT_PAUSED", `Bot paused (cancelled ${cancelledCount} bot-owned open orders)`);
+    await this.insertLog(botId, row.execution_mode, "INFO", "BOT_PAUSED", `Bot paused (cancelled ${cancelledCount} bot-owned open orders)`);
     return this.getBotById(botId, actor);
   }
   async resumeBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status !== "PAUSED" && row.status !== "READY" && row.status !== "STOPPED" && row.status !== "RISK_LOCKED") {
       throw new Error(`Cannot resume bot from status ${row.status}`);
@@ -7185,36 +7895,38 @@ var VolumeExecutionV2Service = class {
     return this.startBot(botId, actor);
   }
   async stopBot(botId, actor, reason = "BOT_STOPPED") {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, reason);
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'STOPPED', enabled = 0, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      "worker"
     );
-    this.insertLog(botId, row.execution_mode, "INFO", "BOT_STOPPED", `Bot stopped (${reason}); cancelled ${cancelledCount} bot-owned open orders`);
+    await this.insertLog(botId, row.execution_mode, "INFO", "BOT_STOPPED", `Bot stopped (${reason}); cancelled ${cancelledCount} bot-owned open orders`);
     return this.getBotById(botId, actor);
   }
   async emergencyStopBot(botId, actor, reason = "OPERATOR_EMERGENCY_STOP") {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, reason);
     const riskState = this.parseRiskState(row);
     riskState.emergencyStopped = true;
     riskState.riskLocked = true;
     riskState.riskLockReason = reason;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots
        SET status = 'STOPPED', enabled = 0, emergency_stopped = 1, last_error = ?,
            risk_state_json = ?, updated_at = ?
        WHERE id = ?`,
-      [reason, JSON.stringify(riskState), Date.now(), botId]
+      [reason, JSON.stringify(riskState), Date.now(), botId],
+      "worker"
     );
-    this.insertLog(botId, row.execution_mode, "RISK", "EMERGENCY_STOP", `Emergency stop triggered: ${reason} (cancelled ${cancelledCount} bot-owned orders)`);
+    await this.insertLog(botId, row.execution_mode, "RISK", "EMERGENCY_STOP", `Emergency stop triggered: ${reason} (cancelled ${cancelledCount} bot-owned orders)`);
     return this.getBotById(botId, actor);
   }
-  cloneBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+  async cloneBot(botId, actor) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     const cfg = this.parseConfig(row);
     return this.createBot(
@@ -7227,16 +7939,17 @@ var VolumeExecutionV2Service = class {
     );
   }
   async deleteBot(botId, actor) {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     await this.cancelBotOwnedOpenOrders(row, "BOT_DELETED");
-    this.dbMgr.execute("DELETE FROM volume_bots WHERE id = ?", [botId]);
+    await this.dbMgr.execute("DELETE FROM volume_bots WHERE id = ?", [botId], "worker");
   }
-  migrateLegacyAutoTradeBot(input, actor) {
+  async migrateLegacyAutoTradeBot(input, actor) {
     const legacyKey = input.id || `legacy_${input.targetPair}`;
-    const existing = this.dbMgr.queryOne(
+    const existing = await this.dbMgr.queryOne(
       "SELECT * FROM volume_bots WHERE migrated_from_legacy_id = ?",
-      [legacyKey]
+      [legacyKey],
+      "worker"
     );
     if (existing) {
       return this.toDTO(existing);
@@ -7246,7 +7959,7 @@ var VolumeExecutionV2Service = class {
     const intervalMs = Math.max(1e3, Math.round((input.intervalSeconds || 3) * 1e3));
     const defaultLot = PrecisionMath.formatAtomicToDecimal(BigInt(pair.minOrderSize), pair.basePrecision);
     const defaultTick = pair.quotePrecision === 0 ? "100" : PrecisionMath.formatAtomicToDecimal(1n, pair.quotePrecision);
-    const created = this.createBot(
+    const created = await this.createBot(
       {
         botName: `${pair.id} Volume Bot (Migrated)`,
         presetId: "CUSTOM",
@@ -7292,7 +8005,7 @@ var VolumeExecutionV2Service = class {
   // =========================================================================
   // READS & QUERIES
   // =========================================================================
-  listBots(actor, filters) {
+  async listBots(actor, filters) {
     let sql = "SELECT * FROM volume_bots WHERE 1=1";
     const params = [];
     if (actor.role !== "admin" && actor.role !== "compliance") {
@@ -7317,58 +8030,67 @@ var VolumeExecutionV2Service = class {
       params.push(filters.pairId);
     }
     sql += " ORDER BY updated_at DESC";
-    const rows = this.dbMgr.query(sql, params);
-    return rows.map((r) => this.toDTO(r));
+    const rows = await this.dbMgr.query(sql, params, "worker");
+    return Promise.all(rows.map((r) => this.toDTO(r)));
   }
-  getBotById(botId, actor) {
-    let row = this.getRowStrict(botId);
+  async getBotById(botId, actor) {
+    let row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     if (row.execution_mode === "LIVE") {
-      this.reconcileBotOrdersAndTradesSync(row, this.getPairConfigStrict(row.pair_id), Date.now());
-      row = this.getRowStrict(botId);
+      await this.reconcileBotOrdersAndTrades(row, this.getPairConfigStrict(row.pair_id), Date.now());
+      row = await this.getRowStrict(botId);
     }
     return this.toDTO(row);
   }
-  getBotHistory(botId, actor, limit = 100) {
-    let row = this.getRowStrict(botId);
+  async getBotHistory(botId, actor, limit = 100) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     if (row.execution_mode === "LIVE") {
-      this.reconcileBotOrdersAndTradesSync(row, this.getPairConfigStrict(row.pair_id), Date.now());
+      await this.reconcileBotOrdersAndTrades(row, this.getPairConfigStrict(row.pair_id), Date.now());
     }
     const safeLimit = Math.max(1, Math.min(500, limit));
-    const orders = this.dbMgr.query(
-      "SELECT * FROM volume_bot_orders WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?",
-      [botId, safeLimit]
-    );
-    const trades = this.dbMgr.query(
-      "SELECT * FROM volume_bot_trades WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?",
-      [botId, safeLimit]
-    );
-    const simEvents = this.dbMgr.query(
-      "SELECT * FROM volume_bot_sim_events WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?",
-      [botId, safeLimit]
-    );
-    const configVersions = this.dbMgr.query(
-      "SELECT id, bot_id, config_version, changed_by, reason, created_at FROM volume_bot_config_versions WHERE bot_id = ? ORDER BY config_version DESC LIMIT 50",
-      [botId]
-    );
+    const [orders, trades, simEvents, configVersions] = await Promise.all([
+      this.dbMgr.query(
+        "SELECT * FROM volume_bot_orders WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?",
+        [botId, safeLimit],
+        "worker"
+      ),
+      this.dbMgr.query(
+        "SELECT * FROM volume_bot_trades WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?",
+        [botId, safeLimit],
+        "worker"
+      ),
+      this.dbMgr.query(
+        "SELECT * FROM volume_bot_sim_events WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?",
+        [botId, safeLimit],
+        "worker"
+      ),
+      this.dbMgr.query(
+        "SELECT id, bot_id, config_version, changed_by, reason, created_at FROM volume_bot_config_versions WHERE bot_id = ? ORDER BY config_version DESC LIMIT 50",
+        [botId],
+        "worker"
+      )
+    ]);
     return { orders, trades, simEvents, configVersions };
   }
-  getBotLogs(botId, actor, limit = 100) {
-    const row = this.getRowStrict(botId);
+  async getBotLogs(botId, actor, limit = 100) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     const safeLimit = Math.max(1, Math.min(500, limit));
     return this.dbMgr.query(
       "SELECT * FROM volume_bot_logs WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?",
-      [botId, safeLimit]
+      [botId, safeLimit],
+      "worker"
     );
   }
   // =========================================================================
   // AUTHORITATIVE SCHEDULER & EXECUTION CYCLE
   // =========================================================================
   async executeSchedulerTick(nowMs = Date.now()) {
-    const runningBots = this.dbMgr.query(
-      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0"
+    const runningBots = await this.dbMgr.query(
+      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0",
+      [],
+      "worker"
     );
     for (const botRow of runningBots) {
       await this.executeBotCycle(botRow.id, nowMs);
@@ -7376,11 +8098,11 @@ var VolumeExecutionV2Service = class {
   }
   async executeBotCycle(botId, nowMs = Date.now()) {
     if (this.processingBotIds.has(botId)) {
-      return this.toDTO(this.getRowStrict(botId));
+      return this.toDTO(await this.getRowStrict(botId));
     }
     this.processingBotIds.add(botId);
     try {
-      let row = this.getRowStrict(botId);
+      let row = await this.getRowStrict(botId);
       if (row.status !== "RUNNING" || !row.enabled || row.emergency_stopped) {
         return this.toDTO(row);
       }
@@ -7390,51 +8112,53 @@ var VolumeExecutionV2Service = class {
       const riskState = this.parseRiskState(row);
       const today = currentUtcDay();
       if (row.daily_reset_day !== today) {
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE volume_bots SET daily_executed_quote_atomic = '0', daily_reset_day = ?, updated_at = ? WHERE id = ?",
-          [today, nowMs, botId]
+          [today, nowMs, botId],
+          "worker"
         );
-        row = this.getRowStrict(botId);
+        row = await this.getRowStrict(botId);
       }
       await this.reconcileBotOrdersAndTrades(row, pair, nowMs);
-      row = this.getRowStrict(botId);
+      row = await this.getRowStrict(botId);
       const remainingQty = PrecisionMath.safeBigInt(row.remaining_qty_atomic);
       if (config.autoStopOnTarget && remainingQty <= 0n) {
         await this.cancelBotOwnedOpenOrders(row, "TARGET_COMPLETED");
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           `UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?`,
-          [nowMs, botId]
+          [nowMs, botId],
+          "worker"
         );
-        this.insertLog(botId, row.execution_mode, "EXECUTION", "TARGET_COMPLETED", "Target execution volume reached 100% from verified trade records");
-        return this.toDTO(this.getRowStrict(botId));
+        await this.insertLog(botId, row.execution_mode, "EXECUTION", "TARGET_COMPLETED", "Target execution volume reached 100% from verified trade records");
+        return this.toDTO(await this.getRowStrict(botId));
       }
       await this.expireTimedOutOrders(row, config, checkpoint, riskState, nowMs);
-      row = this.getRowStrict(botId);
+      row = await this.getRowStrict(botId);
       if (checkpoint.lastSliceRetryCount > config.partialFillRetryLimit && config.partialFillRetryLimit > 0) {
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
         await this.lockBotRisk(row, riskState, `PARTIAL_FILL_RETRY_LIMIT_EXCEEDED (${checkpoint.lastSliceRetryCount}/${config.partialFillRetryLimit})`, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (!pair.isActive || pair.tradingStatus !== "OPEN") {
         checkpoint.lastActionReason = `MARKET_NOT_OPEN (${pair.tradingStatus})`;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (config.executionWindowStartMs && nowMs < config.executionWindowStartMs) {
         checkpoint.lastActionReason = "BEFORE_EXECUTION_WINDOW";
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (config.executionWindowEndMs && nowMs > config.executionWindowEndMs) {
         await this.cancelBotOwnedOpenOrders(row, "EXECUTION_WINDOW_ENDED");
-        this.dbMgr.execute("UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId]);
-        this.insertLog(botId, row.execution_mode, "INFO", "WINDOW_ENDED", "Execution window ended; bot paused");
-        return this.toDTO(this.getRowStrict(botId));
+        await this.dbMgr.execute("UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId], "worker");
+        await this.insertLog(botId, row.execution_mode, "INFO", "WINDOW_ENDED", "Execution window ended; bot paused");
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (checkpoint.cooldownUntil > nowMs) {
         checkpoint.lastActionReason = "COOLDOWN_ACTIVE";
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (checkpoint.nextScheduledAt > nowMs) {
         return this.toDTO(row);
@@ -7443,45 +8167,45 @@ var VolumeExecutionV2Service = class {
       checkpoint.recentOrderTimestamps = (checkpoint.recentOrderTimestamps || []).filter((ts) => ts >= oneMinuteAgo);
       if (checkpoint.recentOrderTimestamps.length >= config.maxOrdersPerMinute) {
         checkpoint.lastActionReason = "RATE_LIMIT_MAX_ORDERS_PER_MIN";
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
-      const openBotOrders = this.getOpenBotOrders(botId);
+      const openBotOrders = await this.getOpenBotOrders(botId);
       riskState.openOrdersCount = openBotOrders.length;
       if (openBotOrders.length >= config.maxOpenOrders) {
         checkpoint.lastActionReason = `MAX_OPEN_ORDERS_REACHED (${openBotOrders.length}/${config.maxOpenOrders})`;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (config.strategy === "ICEBERG" && openBotOrders.length > 0) {
         checkpoint.lastActionReason = "ICEBERG_WAITING_VISIBLE_CLIP";
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
-      const refCheck = this.resolveReferencePriceAtomic(pair, config, nowMs);
+      const refCheck = await this.resolveReferencePriceAtomic(pair, config, nowMs);
       if (!refCheck.ok || refCheck.priceAtomic <= 0n) {
         if (refCheck.stale) riskState.staleDataBlocked = true;
         checkpoint.lastActionReason = refCheck.reason;
         checkpoint.cooldownUntil = nowMs + config.cooldownAfterFailureMs;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        this.insertLog(botId, row.execution_mode, "RISK", "REF_PRICE_BLOCKED", refCheck.reason);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.insertLog(botId, row.execution_mode, "RISK", "REF_PRICE_BLOCKED", refCheck.reason);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       riskState.staleDataBlocked = false;
       const refPriceAtomic = refCheck.priceAtomic;
       checkpoint.lastReferencePriceAtomic = refPriceAtomic.toString();
-      const plan = this.planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs);
+      const plan = await this.planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs);
       if (!plan.ok) {
         if (plan.riskCode === "COLLAR") riskState.collarBreaches += 1;
         if (plan.riskCode === "SLIPPAGE") riskState.slippageBreaches += 1;
         if (plan.riskCode === "STP") riskState.stpInterceptions += 1;
         checkpoint.lastActionReason = plan.reason;
         checkpoint.nextScheduledAt = nowMs + this.computeNextDelayMs(config, checkpoint.sliceIndex);
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        this.insertLog(botId, row.execution_mode, plan.riskCode ? "RISK" : "WARN", plan.riskCode || "SLICE_SKIPPED", plan.reason);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.insertLog(botId, row.execution_mode, plan.riskCode ? "RISK" : "WARN", plan.riskCode || "SLICE_SKIPPED", plan.reason);
+        return this.toDTO(await this.getRowStrict(botId));
       }
-      const riskDecision = this.checkPreTradeRiskAndBalances(
+      const riskDecision = await this.checkPreTradeRiskAndBalances(
         row,
         config,
         pair,
@@ -7496,13 +8220,13 @@ var VolumeExecutionV2Service = class {
         checkpoint.consecutiveFailures += 1;
         checkpoint.cooldownUntil = nowMs + config.cooldownAfterFailureMs;
         checkpoint.lastActionReason = formattedReason;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
         if (riskDecision.hardLock) {
           await this.lockBotRisk(row, riskState, formattedReason, nowMs);
         } else {
-          this.insertLog(botId, row.execution_mode, "RISK", riskDecision.code, formattedReason);
+          await this.insertLog(botId, row.execution_mode, "RISK", riskDecision.code, formattedReason);
         }
-        return this.toDTO(this.getRowStrict(botId));
+        return this.toDTO(await this.getRowStrict(botId));
       }
       checkpoint.sliceIndex += 1;
       checkpoint.lastIdempotencyNonce += 1;
@@ -7523,14 +8247,14 @@ var VolumeExecutionV2Service = class {
       checkpoint.recentOrderTimestamps.push(nowMs);
       checkpoint.nextScheduledAt = nowMs + this.computeNextDelayMs(config, checkpoint.sliceIndex);
       checkpoint.lastActionReason = "ORDER_SUBMITTED";
-      this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-      const refreshed = this.getRowStrict(botId);
+      await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+      const refreshed = await this.getRowStrict(botId);
       if (config.autoStopOnTarget && PrecisionMath.safeBigInt(refreshed.remaining_qty_atomic) <= 0n) {
         await this.cancelBotOwnedOpenOrders(refreshed, "TARGET_COMPLETED");
-        this.dbMgr.execute("UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId]);
-        this.insertLog(botId, refreshed.execution_mode, "EXECUTION", "TARGET_COMPLETED", "Target volume completed 100%");
+        await this.dbMgr.execute("UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId], "worker");
+        await this.insertLog(botId, refreshed.execution_mode, "EXECUTION", "TARGET_COMPLETED", "Target volume completed 100%");
       }
-      return this.toDTO(this.getRowStrict(botId));
+      return this.toDTO(await this.getRowStrict(botId));
     } finally {
       this.processingBotIds.delete(botId);
     }
@@ -7539,20 +8263,21 @@ var VolumeExecutionV2Service = class {
   // ORDER SUBMISSION (IDEMPOTENT, SIMULATION-ISOLATED, LIVE-ENGINE)
   // =========================================================================
   async submitIdempotentOrderForBot(params) {
-    const existing = this.dbMgr.queryOne(
+    const existing = await this.dbMgr.queryOne(
       "SELECT * FROM volume_bot_orders WHERE idempotency_key = ?",
-      [params.idempotencyKey]
+      [params.idempotencyKey],
+      "worker"
     );
     if (existing) {
       return { order: existing, duplicate: true };
     }
-    const row = this.getRowStrict(params.botId);
+    const row = await this.getRowStrict(params.botId);
     const config = this.parseConfig(row);
     const pair = this.getPairConfigStrict(row.pair_id);
     const checkpoint = this.parseCheckpoint(row);
     const riskState = this.parseRiskState(row);
     const nowMs = params.nowMs ?? Date.now();
-    const refCheck = this.resolveReferencePriceAtomic(pair, config, nowMs);
+    const refCheck = await this.resolveReferencePriceAtomic(pair, config, nowMs);
     const refPriceAtomic = refCheck.priceAtomic > 0n ? refCheck.priceAtomic : params.priceAtomic;
     await this.submitPlannedSliceOrder({
       row,
@@ -7566,24 +8291,26 @@ var VolumeExecutionV2Service = class {
       riskState,
       nowMs
     });
-    const created = this.dbMgr.queryOne(
+    const created = await this.dbMgr.queryOne(
       "SELECT * FROM volume_bot_orders WHERE idempotency_key = ?",
-      [params.idempotencyKey]
+      [params.idempotencyKey],
+      "worker"
     );
     if (!created) throw new Error("Order persistence failed");
     return { order: created, duplicate: false };
   }
   async submitPlannedSliceOrder(params) {
     const { row, config, pair, orderPriceAtomic, sliceQtyAtomic, refPriceAtomic, idempotencyKey, nowMs } = params;
-    const dup = this.dbMgr.queryOne(
+    const dup = await this.dbMgr.queryOne(
       "SELECT * FROM volume_bot_orders WHERE idempotency_key = ?",
-      [idempotencyKey]
+      [idempotencyKey],
+      "worker"
     );
     if (dup) return;
     const expiresAt = nowMs + config.orderTimeoutMs;
     if (row.execution_mode === "SIMULATION") {
-      const simOrderId = `simord_${crypto11.randomBytes(8).toString("hex")}`;
-      this.dbMgr.execute(
+      const simOrderId = `simord_${crypto12.randomBytes(8).toString("hex")}`;
+      await this.dbMgr.execute(
         `INSERT INTO volume_bot_orders (
           id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
           price_atomic, amount_atomic, filled_amount_atomic, remaining_amount_atomic,
@@ -7601,36 +8328,39 @@ var VolumeExecutionV2Service = class {
           expiresAt,
           nowMs,
           nowMs
-        ]
+        ],
+        "worker"
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "UPDATE volume_bots SET submitted_orders_count = submitted_orders_count + 1, accepted_orders_count = accepted_orders_count + 1, last_execution_at = ?, updated_at = ? WHERE id = ?",
-        [nowMs, nowMs, row.id]
+        [nowMs, nowMs, row.id],
+        "worker"
       );
       const simMatch = this.evaluateSimulatedMatch(pair, row.execution_side, orderPriceAtomic, sliceQtyAtomic, row.account_id);
       if (simMatch.filledAtomic > 0n) {
-        const simTradeId = `simtrd_${crypto11.randomBytes(8).toString("hex")}`;
+        const simTradeId = `simtrd_${crypto12.randomBytes(8).toString("hex")}`;
         const feeBps = simMatch.isTaker ? pair.takerFeeBps : pair.makerFeeBps;
         const feeAsset = row.execution_side === "BUY" ? pair.baseAsset : pair.quoteAsset;
         const feeBaseSource = row.execution_side === "BUY" ? simMatch.filledAtomic : simMatch.quoteTotalAtomic;
         const { feeAtomic } = PrecisionMath.calculateFeeBpsAtomic(feeBaseSource, feeBps);
         const slippageBps = Number(PrecisionMath.computePriceDeviationBps(simMatch.execPriceAtomic, refPriceAtomic));
-        this.dbMgr.runInTransaction(() => {
+        await this.dbMgr.runInTransaction(async () => {
           const remainingAfter = sliceQtyAtomic - simMatch.filledAtomic;
           const nextOrdStatus = remainingAfter === 0n ? "FILLED" : "PARTIALLY_FILLED";
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `UPDATE volume_bot_orders
              SET filled_amount_atomic = ?, remaining_amount_atomic = ?, status = ?, updated_at = ?
              WHERE id = ?`,
-            [simMatch.filledAtomic.toString(), remainingAfter.toString(), nextOrdStatus, nowMs, simOrderId]
+            [simMatch.filledAtomic.toString(), remainingAfter.toString(), nextOrdStatus, nowMs, simOrderId],
+            "worker"
           );
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `INSERT INTO volume_bot_sim_events (
               id, bot_id, pair_id, event_type, side, price_atomic, amount_atomic, quote_total_atomic,
               fee_atomic, order_id, trade_id, details_json, timestamp
             ) VALUES (?, ?, ?, 'SIM_FILL', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              `simevt_${crypto11.randomBytes(8).toString("hex")}`,
+              `simevt_${crypto12.randomBytes(8).toString("hex")}`,
               row.id,
               pair.id,
               row.execution_side,
@@ -7642,9 +8372,10 @@ var VolumeExecutionV2Service = class {
               simTradeId,
               JSON.stringify({ strategy: config.strategy, referencePriceAtomic: refPriceAtomic.toString() }),
               nowMs
-            ]
+            ],
+            "worker"
           );
-          this.recordBotTradeAtomic({
+          await this.recordBotTradeAtomic({
             botId: row.id,
             tradeId: simTradeId,
             orderId: simOrderId,
@@ -7660,8 +8391,8 @@ var VolumeExecutionV2Service = class {
             timestamp: nowMs,
             orderStatusAfter: nextOrdStatus
           });
-        });
-        this.insertLog(
+        }, { lane: "worker" });
+        await this.insertLog(
           row.id,
           "SIMULATION",
           "EXECUTION",
@@ -7670,7 +8401,7 @@ var VolumeExecutionV2Service = class {
           { orderId: simOrderId, tradeId: simTradeId, slippageBps }
         );
       } else {
-        this.insertLog(
+        await this.insertLog(
           row.id,
           "SIMULATION",
           "INFO",
@@ -7682,8 +8413,8 @@ var VolumeExecutionV2Service = class {
       return;
     }
     const engine = this.engineManager.getEngine(pair.id);
-    const liveOrderId = `vord_${crypto11.randomBytes(8).toString("hex")}`;
-    this.dbMgr.execute(
+    const liveOrderId = `vord_${crypto12.randomBytes(8).toString("hex")}`;
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_orders (
         id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
         price_atomic, amount_atomic, filled_amount_atomic, remaining_amount_atomic,
@@ -7701,11 +8432,13 @@ var VolumeExecutionV2Service = class {
         expiresAt,
         nowMs,
         nowMs
-      ]
+      ],
+      "worker"
     );
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       "UPDATE volume_bots SET submitted_orders_count = submitted_orders_count + 1, last_execution_at = ?, updated_at = ? WHERE id = ?",
-      [nowMs, nowMs, row.id]
+      [nowMs, nowMs, row.id],
+      "worker"
     );
     try {
       const result = await engine.submitOrder({
@@ -7718,19 +8451,21 @@ var VolumeExecutionV2Service = class {
         amount: Number(sliceQtyAtomic)
       });
       const mappedStatus = result.status === "NEW" ? "ACCEPTED" : result.status === "PARTIALLY_FILLED" ? "PARTIALLY_FILLED" : result.status === "FILLED" ? "FILLED" : result.status === "CANCELLED" ? "CANCELLED" : "REJECTED";
-      const dbOrder = this.dbMgr.queryOne("SELECT filled_amount, remaining_amount FROM orders WHERE id = ?", [liveOrderId]);
+      const dbOrder = await this.dbMgr.queryOne("SELECT filled_amount, remaining_amount FROM orders WHERE id = ?", [liveOrderId]);
       const filledAtomic = dbOrder ? PrecisionMath.safeBigInt(dbOrder.filled_amount) : 0n;
       const remainingAtomic = dbOrder ? PrecisionMath.safeBigInt(dbOrder.remaining_amount) : sliceQtyAtomic;
-      this.dbMgr.runInTransaction(() => {
-        this.dbMgr.execute(
+      await this.dbMgr.runInTransaction(async () => {
+        await this.dbMgr.execute(
           `UPDATE volume_bot_orders
            SET status = ?, filled_amount_atomic = ?, remaining_amount_atomic = ?, updated_at = ?
            WHERE id = ?`,
-          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, liveOrderId]
+          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, liveOrderId],
+          "worker"
         );
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE volume_bots SET accepted_orders_count = accepted_orders_count + 1, updated_at = ? WHERE id = ?",
-          [nowMs, row.id]
+          [nowMs, row.id],
+          "worker"
         );
         for (const fill of result.fills) {
           const fillPriceAtomic = PrecisionMath.safeBigInt(fill.price);
@@ -7739,7 +8474,7 @@ var VolumeExecutionV2Service = class {
           const fillFeeAtomic = PrecisionMath.safeBigInt(fill.takerFee);
           const feeAsset = row.execution_side === "BUY" ? pair.baseAsset : pair.quoteAsset;
           const slippageBps = Number(PrecisionMath.computePriceDeviationBps(fillPriceAtomic, refPriceAtomic));
-          this.recordBotTradeAtomic({
+          await this.recordBotTradeAtomic({
             botId: row.id,
             tradeId: fill.id,
             orderId: liveOrderId,
@@ -7756,8 +8491,8 @@ var VolumeExecutionV2Service = class {
             orderStatusAfter: mappedStatus
           });
         }
-      });
-      this.insertLog(
+      }, { lane: "worker" });
+      await this.insertLog(
         row.id,
         "LIVE",
         result.fills.length > 0 ? "EXECUTION" : "INFO",
@@ -7767,15 +8502,17 @@ var VolumeExecutionV2Service = class {
       );
     } catch (err) {
       const msg = err?.message || "MatchingEngine order rejected";
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bot_orders SET status = 'REJECTED', last_error = ?, updated_at = ? WHERE id = ?`,
-        [msg, nowMs, liveOrderId]
+        [msg, nowMs, liveOrderId],
+        "worker"
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "UPDATE volume_bots SET rejected_orders_count = rejected_orders_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
-        [msg, nowMs, row.id]
+        [msg, nowMs, row.id],
+        "worker"
       );
-      this.insertLog(row.id, "LIVE", "ERROR", "LIVE_ORDER_REJECTED", msg, { orderId: liveOrderId });
+      await this.insertLog(row.id, "LIVE", "ERROR", "LIVE_ORDER_REJECTED", msg, { orderId: liveOrderId });
       throw err;
     }
   }
@@ -7786,40 +8523,46 @@ var VolumeExecutionV2Service = class {
    * Records a trade atomically ONLY ONCE per (botId, tradeId, executionMode).
    * Submitted/open/cancelled/rejected orders never call this and never increment executed volume.
    */
-  recordBotTradeAtomic(params) {
+  async recordBotTradeAtomic(params) {
     if (params.amountAtomic <= 0n) return false;
-    const existing = this.dbMgr.queryOne(
-      "SELECT id FROM volume_bot_trades WHERE bot_id = ? AND trade_id = ? AND execution_mode = ?",
-      [params.botId, params.tradeId, params.executionMode]
-    );
-    if (existing) {
-      return false;
-    }
-    const bot = this.getRowStrict(params.botId);
-    const targetAtomic = PrecisionMath.safeBigInt(bot.target_qty_atomic);
-    const prevExecutedAtomic = PrecisionMath.safeBigInt(bot.executed_qty_atomic);
-    const prevExecutedQuote = PrecisionMath.safeBigInt(bot.executed_quote_atomic);
-    const prevTotalFees = PrecisionMath.safeBigInt(bot.total_fees_atomic);
-    const prevWeightedNum = PrecisionMath.safeBigInt(bot.weighted_price_num_atomic);
-    const prevDailyQuote = bot.daily_reset_day === currentUtcDay() ? PrecisionMath.safeBigInt(bot.daily_executed_quote_atomic) : 0n;
-    const prevSlippageSum = PrecisionMath.safeBigInt(bot.total_slippage_bps_sum);
-    const nextExecutedAtomic = prevExecutedAtomic + params.amountAtomic;
-    const nextRemainingAtomic = targetAtomic > nextExecutedAtomic ? targetAtomic - nextExecutedAtomic : 0n;
-    const nextExecutedQuote = prevExecutedQuote + params.quoteTotalAtomic;
-    const nextTotalFees = prevTotalFees + params.feeAtomic;
-    const nextWeightedNum = prevWeightedNum + params.priceAtomic * params.amountAtomic;
-    const nextDailyQuote = prevDailyQuote + params.quoteTotalAtomic;
-    const nextSlippageSum = prevSlippageSum + BigInt(Math.max(0, Math.trunc(params.slippageBps)));
-    const partialDelta = params.orderStatusAfter === "PARTIALLY_FILLED" ? 1 : 0;
-    const filledDelta = params.orderStatusAfter === "FILLED" ? 1 : 0;
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    return this.dbMgr.runInTransaction(async () => {
+      const existing = await this.dbMgr.queryOne(
+        "SELECT id FROM volume_bot_trades WHERE bot_id = ? AND trade_id = ? AND execution_mode = ?",
+        [params.botId, params.tradeId, params.executionMode],
+        "worker"
+      );
+      if (existing) {
+        return false;
+      }
+      const bot = await this.dbMgr.queryOne(
+        "SELECT * FROM volume_bots WHERE id = ? FOR UPDATE",
+        [params.botId],
+        "worker"
+      );
+      if (!bot) throw new Error(`Volume bot "${params.botId}" not found`);
+      const targetAtomic = PrecisionMath.safeBigInt(bot.target_qty_atomic);
+      const prevExecutedAtomic = PrecisionMath.safeBigInt(bot.executed_qty_atomic);
+      const prevExecutedQuote = PrecisionMath.safeBigInt(bot.executed_quote_atomic);
+      const prevTotalFees = PrecisionMath.safeBigInt(bot.total_fees_atomic);
+      const prevWeightedNum = PrecisionMath.safeBigInt(bot.weighted_price_num_atomic);
+      const prevDailyQuote = bot.daily_reset_day === currentUtcDay() ? PrecisionMath.safeBigInt(bot.daily_executed_quote_atomic) : 0n;
+      const prevSlippageSum = PrecisionMath.safeBigInt(bot.total_slippage_bps_sum);
+      const nextExecutedAtomic = prevExecutedAtomic + params.amountAtomic;
+      const nextRemainingAtomic = targetAtomic > nextExecutedAtomic ? targetAtomic - nextExecutedAtomic : 0n;
+      const nextExecutedQuote = prevExecutedQuote + params.quoteTotalAtomic;
+      const nextTotalFees = prevTotalFees + params.feeAtomic;
+      const nextWeightedNum = prevWeightedNum + params.priceAtomic * params.amountAtomic;
+      const nextDailyQuote = prevDailyQuote + params.quoteTotalAtomic;
+      const nextSlippageSum = prevSlippageSum + BigInt(Math.max(0, Math.trunc(params.slippageBps)));
+      const partialDelta = params.orderStatusAfter === "PARTIALLY_FILLED" ? 1 : 0;
+      const filledDelta = params.orderStatusAfter === "FILLED" ? 1 : 0;
+      await this.dbMgr.execute(
         `INSERT INTO volume_bot_trades (
           id, trade_id, bot_id, order_id, pair_id, execution_mode, side,
           price_atomic, amount_atomic, quote_total_atomic, fee_atomic, fee_asset, slippage_bps, timestamp
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          `vbtrd_${crypto11.randomBytes(8).toString("hex")}`,
+          `vbtrd_${crypto12.randomBytes(8).toString("hex")}`,
           params.tradeId,
           params.botId,
           params.orderId,
@@ -7833,9 +8576,10 @@ var VolumeExecutionV2Service = class {
           params.feeAsset,
           Math.max(0, Math.trunc(params.slippageBps)),
           params.timestamp
-        ]
+        ],
+        "worker"
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bots
          SET executed_qty_atomic = ?, remaining_qty_atomic = ?, executed_quote_atomic = ?,
              total_fees_atomic = ?, weighted_price_num_atomic = ?, daily_executed_quote_atomic = ?,
@@ -7857,15 +8601,16 @@ var VolumeExecutionV2Service = class {
           params.timestamp,
           Date.now(),
           params.botId
-        ]
+        ],
+        "worker"
       );
-    });
-    return true;
+      return true;
+    }, { lane: "worker" });
   }
   // =========================================================================
   // STRATEGY SLICING, PRICE PROTECTION, RISK & BALANCE CHECKS
   // =========================================================================
-  resolveReferencePriceAtomic(pair, config, nowMs) {
+  async resolveReferencePriceAtomic(pair, config, nowMs) {
     const engine = this.engineManager.getEngine(pair.id);
     const depth = engine.getDepth(5);
     const bestBid = depth.bids[0]?.price || 0;
@@ -7878,12 +8623,13 @@ var VolumeExecutionV2Service = class {
     } else if (bestAsk > 0) {
       bookMidAtomic = BigInt(bestAsk);
     } else {
-      const lastTrade = this.dbMgr.queryOne(
+      const lastTrade = await this.dbMgr.queryOne(
         "SELECT price FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT 1",
-        [pair.id]
+        [pair.id],
+        "worker"
       );
-      if (lastTrade && lastTrade.price > 0) {
-        bookMidAtomic = BigInt(Math.trunc(lastTrade.price));
+      if (lastTrade && Number(lastTrade.price) > 0) {
+        bookMidAtomic = BigInt(Math.trunc(Number(lastTrade.price)));
       }
     }
     if (config.referencePriceSource === "INTERNAL_BOOK") {
@@ -7935,7 +8681,7 @@ var VolumeExecutionV2Service = class {
     }
     return { ok: false, priceAtomic: 0n, reason: "NO_VALID_REFERENCE_PRICE" };
   }
-  planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs) {
+  async planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs) {
     const tickAtomic = PrecisionMath.parseDecimalToAtomic(config.tickSize, pair.quotePrecision);
     const lotAtomic = PrecisionMath.parseDecimalToAtomic(config.lotSize, pair.basePrecision);
     const minSliceAtomic = PrecisionMath.parseDecimalToAtomic(config.minSliceSize, pair.basePrecision);
@@ -7957,9 +8703,10 @@ var VolumeExecutionV2Service = class {
       rawSliceAtomic = PrecisionMath.maxBigInt(minSliceAtomic, PrecisionMath.minBigInt(maxSliceAtomic, targetPerSlice));
     } else if (config.strategy === "VWAP") {
       const lookbackMs = (config.vwapLookbackMinutes || 30) * 6e4;
-      const recentMarketTrades = this.dbMgr.query(
+      const recentMarketTrades = await this.dbMgr.query(
         "SELECT amount FROM trades WHERE pair_id = ? AND timestamp >= ?",
-        [pair.id, nowMs - lookbackMs]
+        [pair.id, nowMs - lookbackMs],
+        "worker"
       );
       if (recentMarketTrades.length > 0) {
         let totalVolAtomic = 0n;
@@ -8117,7 +8864,7 @@ var VolumeExecutionV2Service = class {
     }
     return { ok: true, orderPriceAtomic, sliceQtyAtomic, reason: "PLANNED" };
   }
-  checkPreTradeRiskAndBalances(row, config, pair, orderPriceAtomic, sliceQtyAtomic, openBotOrders, riskState, nowMs) {
+  async checkPreTradeRiskAndBalances(row, config, pair, orderPriceAtomic, sliceQtyAtomic, openBotOrders, riskState, nowMs) {
     const sliceNotionalAtomic = PrecisionMath.computeQuoteNotionalAtomic(orderPriceAtomic, sliceQtyAtomic, pair.basePrecision);
     const maxOrderNotionalAtomic = PrecisionMath.parseDecimalToAtomic(config.maxOrderNotional || "0", pair.quotePrecision);
     if (maxOrderNotionalAtomic > 0n && sliceNotionalAtomic > maxOrderNotionalAtomic) {
@@ -8158,8 +8905,10 @@ var VolumeExecutionV2Service = class {
     }
     riskState.lastRiskCheckAt = nowMs;
     if (row.execution_mode === "LIVE") {
-      const baseBal = this.ledger.getBalance(row.account_id, pair.baseAsset);
-      const quoteBal = this.ledger.getBalance(row.account_id, pair.quoteAsset);
+      const [baseBal, quoteBal] = await Promise.all([
+        this.ledger.getBalance(row.account_id, pair.baseAsset),
+        this.ledger.getBalance(row.account_id, pair.quoteAsset)
+      ]);
       const availBase = BigInt(baseBal.available);
       const availQuote = BigInt(quoteBal.available);
       const lockedBase = BigInt(baseBal.lockedOrder);
@@ -8231,7 +8980,7 @@ var VolumeExecutionV2Service = class {
   // RECONCILIATION, EXPIRY & CANCEL-ONLY-BOT-OWNED ORDERS
   // =========================================================================
   async recoverAll() {
-    const bots = this.dbMgr.query("SELECT * FROM volume_bots");
+    const bots = await this.dbMgr.query("SELECT * FROM volume_bots", [], "worker");
     const now = Date.now();
     for (const bot of bots) {
       try {
@@ -8246,35 +8995,35 @@ var VolumeExecutionV2Service = class {
     }
   }
   async reconcileBotOrdersAndTrades(row, pair, nowMs) {
-    this.reconcileBotOrdersAndTradesSync(row, pair, nowMs);
-  }
-  reconcileBotOrdersAndTradesSync(row, pair, nowMs) {
     if (row.execution_mode !== "LIVE") return;
-    const botOrders = this.dbMgr.query(
+    const botOrders = await this.dbMgr.query(
       "SELECT * FROM volume_bot_orders WHERE bot_id = ? AND execution_mode = 'LIVE' AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED')",
-      [row.id]
+      [row.id],
+      "worker"
     );
     for (const botOrd of botOrders) {
-      const dbOrd = this.dbMgr.queryOne("SELECT * FROM orders WHERE id = ?", [botOrd.id]);
+      const dbOrd = await this.dbMgr.queryOne("SELECT * FROM orders WHERE id = ?", [botOrd.id], "worker");
       if (!dbOrd) continue;
       const mappedStatus = dbOrd.status === "NEW" ? "ACCEPTED" : dbOrd.status === "PARTIALLY_FILLED" ? "PARTIALLY_FILLED" : dbOrd.status === "FILLED" ? "FILLED" : dbOrd.status === "CANCELLED" ? "CANCELLED" : "REJECTED";
       const filledAtomic = PrecisionMath.safeBigInt(dbOrd.filled_amount);
       const remainingAtomic = PrecisionMath.safeBigInt(dbOrd.remaining_amount);
       if (mappedStatus !== botOrd.status || filledAtomic.toString() !== botOrd.filled_amount_atomic || remainingAtomic.toString() !== botOrd.remaining_amount_atomic) {
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE volume_bot_orders SET status = ?, filled_amount_atomic = ?, remaining_amount_atomic = ?, updated_at = ? WHERE id = ?",
-          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, botOrd.id]
+          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, botOrd.id],
+          "worker"
         );
       }
-      const engineTrades = this.dbMgr.query(
+      const engineTrades = await this.dbMgr.query(
         "SELECT * FROM trades WHERE taker_order_id = ? OR maker_order_id = ?",
-        [botOrd.id, botOrd.id]
+        [botOrd.id, botOrd.id],
+        "worker"
       );
       for (const t of engineTrades) {
         const isMaker = t.maker_order_id === botOrd.id;
         const fee = isMaker ? t.maker_fee : t.taker_fee;
         const feeAsset = botOrd.side === "BUY" ? pair.baseAsset : pair.quoteAsset;
-        this.recordBotTradeAtomic({
+        await this.recordBotTradeAtomic({
           botId: row.id,
           tradeId: t.id,
           orderId: botOrd.id,
@@ -8287,18 +9036,19 @@ var VolumeExecutionV2Service = class {
           feeAtomic: PrecisionMath.safeBigInt(fee),
           feeAsset,
           slippageBps: 0,
-          timestamp: t.timestamp,
+          timestamp: Number(t.timestamp),
           orderStatusAfter: mappedStatus
         });
       }
     }
   }
   async expireTimedOutOrders(row, _config, checkpoint, _riskState, nowMs) {
-    const expiredOrders = this.dbMgr.query(
+    const expiredOrders = await this.dbMgr.query(
       `SELECT * FROM volume_bot_orders
        WHERE bot_id = ? AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED')
        AND expires_at IS NOT NULL AND expires_at <= ?`,
-      [row.id, nowMs]
+      [row.id, nowMs],
+      "worker"
     );
     if (expiredOrders.length === 0) return;
     const engine = row.execution_mode === "LIVE" ? this.engineManager.getEngine(row.pair_id) : null;
@@ -8313,30 +9063,32 @@ var VolumeExecutionV2Service = class {
       if (isPartial) {
         checkpoint.lastSliceRetryCount += 1;
       }
-      this.dbMgr.runInTransaction(() => {
-        this.dbMgr.execute(
+      await this.dbMgr.runInTransaction(async () => {
+        await this.dbMgr.execute(
           `UPDATE volume_bot_orders SET status = 'EXPIRED', retry_count = retry_count + 1, updated_at = ? WHERE id = ?`,
-          [nowMs, ord.id]
+          [nowMs, ord.id],
+          "worker"
         );
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE volume_bots SET expired_orders_count = expired_orders_count + 1, cancelled_orders_count = cancelled_orders_count + 1, updated_at = ? WHERE id = ?",
-          [nowMs, row.id]
+          [nowMs, row.id],
+          "worker"
         );
-      });
-      this.insertLog(row.id, row.execution_mode, "WARN", "ORDER_EXPIRED", `Order ${ord.id} timed out and expired`, {
+      }, { lane: "worker" });
+      await this.insertLog(row.id, row.execution_mode, "WARN", "ORDER_EXPIRED", `Order ${ord.id} timed out and expired`, {
         orderId: ord.id,
         filledAtomic: ord.filled_amount_atomic,
         partialRetryCount: checkpoint.lastSliceRetryCount
       });
     }
-    this.saveCheckpointAndRisk(row.id, checkpoint, _riskState, nowMs);
+    await this.saveCheckpointAndRisk(row.id, checkpoint, _riskState, nowMs);
   }
   /**
    * Cancels ONLY orders belonging explicitly to this bot in `volume_bot_orders`.
    * Never touches manual orders or other bots' orders on the same account.
    */
   async cancelBotOwnedOpenOrders(row, reason) {
-    const openOrders = this.getOpenBotOrders(row.id);
+    const openOrders = await this.getOpenBotOrders(row.id);
     if (openOrders.length === 0) return 0;
     let cancelled = 0;
     const now = Date.now();
@@ -8348,16 +9100,18 @@ var VolumeExecutionV2Service = class {
         } catch {
         }
       }
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bot_orders SET status = 'CANCELLED', last_error = ?, updated_at = ? WHERE id = ? AND bot_id = ?`,
-        [reason, now, ord.id, row.id]
+        [reason, now, ord.id, row.id],
+        "worker"
       );
       cancelled += 1;
     }
     if (cancelled > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         "UPDATE volume_bots SET cancelled_orders_count = cancelled_orders_count + ?, updated_at = ? WHERE id = ?",
-        [cancelled, now, row.id]
+        [cancelled, now, row.id],
+        "worker"
       );
     }
     return cancelled;
@@ -8366,11 +9120,12 @@ var VolumeExecutionV2Service = class {
     await this.cancelBotOwnedOpenOrders(row, reason);
     riskState.riskLocked = true;
     riskState.riskLockReason = reason;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'RISK_LOCKED', enabled = 0, last_error = ?, risk_state_json = ?, updated_at = ? WHERE id = ?`,
-      [reason, JSON.stringify(riskState), nowMs, row.id]
+      [reason, JSON.stringify(riskState), nowMs, row.id],
+      "worker"
     );
-    this.insertLog(row.id, row.execution_mode, "RISK", "BOT_RISK_LOCKED", reason);
+    await this.insertLog(row.id, row.execution_mode, "RISK", "BOT_RISK_LOCKED", reason);
   }
   // =========================================================================
   // SIMULATION MATCH EVALUATOR (READ-ONLY BOOK SNAPSHOT, ZERO MUTATION)
@@ -8406,15 +9161,16 @@ var VolumeExecutionV2Service = class {
   // =========================================================================
   // SERIALIZATION & HELPERS
   // =========================================================================
-  getRowStrict(botId) {
-    const row = this.dbMgr.queryOne("SELECT * FROM volume_bots WHERE id = ?", [botId]);
+  async getRowStrict(botId) {
+    const row = await this.dbMgr.queryOne("SELECT * FROM volume_bots WHERE id = ?", [botId], "worker");
     if (!row) throw new Error(`Volume bot "${botId}" not found`);
     return row;
   }
-  getOpenBotOrders(botId) {
+  async getOpenBotOrders(botId) {
     return this.dbMgr.query(
       `SELECT * FROM volume_bot_orders WHERE bot_id = ? AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED') ORDER BY created_at ASC`,
-      [botId]
+      [botId],
+      "worker"
     );
   }
   parseConfig(row) {
@@ -8434,33 +9190,35 @@ var VolumeExecutionV2Service = class {
       return defaultRiskState();
     }
   }
-  saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs) {
-    this.dbMgr.execute(
+  async saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs) {
+    await this.dbMgr.execute(
       "UPDATE volume_bots SET checkpoint_json = ?, risk_state_json = ?, updated_at = ? WHERE id = ?",
-      [JSON.stringify(checkpoint), JSON.stringify(riskState), nowMs, botId]
+      [JSON.stringify(checkpoint), JSON.stringify(riskState), nowMs, botId],
+      "worker"
     );
   }
-  saveConfigVersionSnapshot(botId, version, config, changedBy, reason) {
-    this.dbMgr.execute(
+  async saveConfigVersionSnapshot(botId, version, config, changedBy, reason) {
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_config_versions (id, bot_id, config_version, config_json, changed_by, reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
-        `vcfg_${crypto11.randomBytes(8).toString("hex")}`,
+        `vcfg_${crypto12.randomBytes(8).toString("hex")}`,
         botId,
         version,
         JSON.stringify(config),
         changedBy,
         reason,
         Date.now()
-      ]
+      ],
+      "worker"
     );
   }
-  insertLog(botId, executionMode, level, eventType, message, details) {
-    this.dbMgr.execute(
+  async insertLog(botId, executionMode, level, eventType, message, details) {
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_logs (id, bot_id, execution_mode, level, event_type, message, details_json, timestamp)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        `vblog_${crypto11.randomBytes(8).toString("hex")}`,
+        `vblog_${crypto12.randomBytes(8).toString("hex")}`,
         botId,
         executionMode,
         level,
@@ -8468,7 +9226,8 @@ var VolumeExecutionV2Service = class {
         message,
         details ? JSON.stringify(details) : null,
         Date.now()
-      ]
+      ],
+      "worker"
     );
   }
   computeNextDelayMs(config, seed) {
@@ -8477,12 +9236,12 @@ var VolumeExecutionV2Service = class {
     const offset = seed * 2654435761 % (span + 1);
     return config.minIntervalMs + Math.abs(offset);
   }
-  toDTO(row) {
+  async toDTO(row) {
     const pair = this.getPairConfigStrict(row.pair_id);
     const config = this.parseConfig(row);
     const checkpoint = this.parseCheckpoint(row);
     const riskState = this.parseRiskState(row);
-    const openOrdersCount = this.getOpenBotOrders(row.id).length;
+    const openOrdersCount = (await this.getOpenBotOrders(row.id)).length;
     riskState.openOrdersCount = openOrdersCount;
     const targetAtomic = PrecisionMath.safeBigInt(row.target_qty_atomic);
     const executedAtomic = PrecisionMath.safeBigInt(row.executed_qty_atomic);
@@ -8493,8 +9252,9 @@ var VolumeExecutionV2Service = class {
     const dailyQuoteAtomic = row.daily_reset_day === currentUtcDay() ? PrecisionMath.safeBigInt(row.daily_executed_quote_atomic) : 0n;
     const avgFillAtomic = PrecisionMath.computeWeightedAveragePrice(weightedNumAtomic, executedAtomic);
     const completionPct = targetAtomic > 0n ? Number(PrecisionMath.minBigInt(targetAtomic, executedAtomic) * 10000n / targetAtomic) / 100 : 0;
+    const totalTrades = Number(row.total_trades_count || 0);
     const slippageSum = PrecisionMath.safeBigInt(row.total_slippage_bps_sum);
-    const avgSlippageBps = row.total_trades_count > 0 ? Number(slippageSum / BigInt(row.total_trades_count)) : 0;
+    const avgSlippageBps = totalTrades > 0 ? Number(slippageSum / BigInt(totalTrades)) : 0;
     return {
       id: row.id,
       name: row.name,
@@ -8510,8 +9270,8 @@ var VolumeExecutionV2Service = class {
       executionSide: row.execution_side,
       strategy: row.strategy,
       status: row.status,
-      enabled: Boolean(row.enabled),
-      configVersion: row.config_version,
+      enabled: Boolean(Number(row.enabled)),
+      configVersion: Number(row.config_version),
       config,
       metrics: {
         targetVolume: PrecisionMath.formatAtomicToDecimal(targetAtomic, pair.basePrecision, true),
@@ -8529,25 +9289,25 @@ var VolumeExecutionV2Service = class {
         totalFeesAtomic: totalFeesAtomic.toString(),
         dailyExecutedQuote: PrecisionMath.formatAtomicToDecimal(dailyQuoteAtomic, pair.quotePrecision, true),
         dailyExecutedQuoteAtomic: dailyQuoteAtomic.toString(),
-        submittedOrdersCount: row.submitted_orders_count,
-        acceptedOrdersCount: row.accepted_orders_count,
-        partialFillsCount: row.partial_fills_count,
-        filledOrdersCount: row.filled_orders_count,
-        cancelledOrdersCount: row.cancelled_orders_count,
-        rejectedOrdersCount: row.rejected_orders_count,
-        expiredOrdersCount: row.expired_orders_count,
-        totalTradesCount: row.total_trades_count,
+        submittedOrdersCount: Number(row.submitted_orders_count || 0),
+        acceptedOrdersCount: Number(row.accepted_orders_count || 0),
+        partialFillsCount: Number(row.partial_fills_count || 0),
+        filledOrdersCount: Number(row.filled_orders_count || 0),
+        cancelledOrdersCount: Number(row.cancelled_orders_count || 0),
+        rejectedOrdersCount: Number(row.rejected_orders_count || 0),
+        expiredOrdersCount: Number(row.expired_orders_count || 0),
+        totalTradesCount: totalTrades,
         averageSlippageBps: avgSlippageBps,
         openOrdersCount
       },
       riskState,
       checkpoint,
-      emergencyStopped: Boolean(row.emergency_stopped),
-      lastExecutionAt: row.last_execution_at,
+      emergencyStopped: Boolean(Number(row.emergency_stopped)),
+      lastExecutionAt: row.last_execution_at ? Number(row.last_execution_at) : null,
       lastError: row.last_error,
       migratedFromLegacyId: row.migrated_from_legacy_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at)
     };
   }
 };
@@ -8632,15 +9392,15 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     }
     next();
   };
-  const logAudit = (req, action, resource, payload) => {
+  const logAudit = async (req, action, resource, payload) => {
     const actorId = req.user?.userId || "anonymous";
     const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
-    complianceService.logAudit(actorId, action, resource, payload, ip);
+    await complianceService.logAudit(actorId, action, resource, payload, ip);
   };
-  router.get("/bots", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bots = svc.listBots(getActor(req), {
+      const bots = await svc.listBots(getActor(req), {
         environment: req.query.environment,
         executionMode: req.query.executionMode,
         pairId: req.query.pairId
@@ -8650,67 +9410,67 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
       handleRouteError(res, err);
     }
   });
-  router.post("/bots", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.post("/bots", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
       const deploy = Boolean(req.body?.deploy);
-      const bot = svc.createBot(req.body || {}, getActor(req), { deploy });
-      logAudit(req, "VOLUME_BOT_CREATE", `vbot:${bot.id}`, {
+      const bot = await svc.createBot(req.body || {}, getActor(req), { deploy });
+      await logAudit(req, "VOLUME_BOT_CREATE", `vbot:${bot.id}`, {
         pairId: bot.pairId,
         strategy: bot.strategy,
         executionMode: bot.executionMode,
         environment: bot.environment
       });
-      dbMgr.saveToFile();
       res.status(201).json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.post("/bots/migrate-legacy", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.post("/bots/migrate-legacy", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
       const legacyItems = Array.isArray(req.body?.bots) ? req.body.bots : [req.body];
-      const migrated = legacyItems.filter((item) => item && item.targetPair).map((item) => svc.migrateLegacyAutoTradeBot(item, getActor(req)));
-      logAudit(req, "VOLUME_BOT_MIGRATE_LEGACY", "vbot:batch", { count: migrated.length });
-      dbMgr.saveToFile();
+      const migrated = [];
+      for (const item of legacyItems) {
+        if (item && item.targetPair) {
+          migrated.push(await svc.migrateLegacyAutoTradeBot(item, getActor(req)));
+        }
+      }
+      await logAudit(req, "VOLUME_BOT_MIGRATE_LEGACY", "vbot:batch", { count: migrated.length });
       res.json({ success: true, bots: migrated });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.put("/bots/:id", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.put("/bots/:id", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.updateBot(req.params.id, req.body || {}, getActor(req));
-      logAudit(req, "VOLUME_BOT_UPDATE", `vbot:${bot.id}`, { configVersion: bot.configVersion });
-      dbMgr.saveToFile();
+      const bot = await svc.updateBot(req.params.id, req.body || {}, getActor(req));
+      await logAudit(req, "VOLUME_BOT_UPDATE", `vbot:${bot.id}`, { configVersion: bot.configVersion });
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.post("/bots/:id/rollback", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.post("/bots/:id/rollback", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
       const targetVersion = Number(req.body?.configVersion);
       if (!Number.isInteger(targetVersion) || targetVersion < 1) {
         return res.status(400).json({ success: false, error: "Valid configVersion integer is required" });
       }
-      const bot = svc.rollbackBotConfig(req.params.id, targetVersion, getActor(req));
-      logAudit(req, "VOLUME_BOT_ROLLBACK", `vbot:${bot.id}`, { targetVersion, newVersion: bot.configVersion });
-      dbMgr.saveToFile();
+      const bot = await svc.rollbackBotConfig(req.params.id, targetVersion, getActor(req));
+      await logAudit(req, "VOLUME_BOT_ROLLBACK", `vbot:${bot.id}`, { targetVersion, newVersion: bot.configVersion });
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.post("/bots/:id/deploy", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.post("/bots/:id/deploy", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.deployBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_DEPLOY", `vbot:${bot.id}`);
-      dbMgr.saveToFile();
+      const bot = await svc.deployBot(req.params.id, getActor(req));
+      await logAudit(req, "VOLUME_BOT_DEPLOY", `vbot:${bot.id}`);
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8720,8 +9480,7 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const bot = await svc.startBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_START", `vbot:${bot.id}`, { executionMode: bot.executionMode });
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_START", `vbot:${bot.id}`, { executionMode: bot.executionMode });
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8731,8 +9490,7 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const bot = await svc.pauseBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_PAUSE", `vbot:${bot.id}`);
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_PAUSE", `vbot:${bot.id}`);
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8742,8 +9500,7 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const bot = await svc.resumeBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_RESUME", `vbot:${bot.id}`);
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_RESUME", `vbot:${bot.id}`);
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8753,8 +9510,7 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const bot = await svc.stopBot(req.params.id, getActor(req), req.body?.reason || "OPERATOR_STOP");
-      logAudit(req, "VOLUME_BOT_STOP", `vbot:${bot.id}`);
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_STOP", `vbot:${bot.id}`);
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8764,8 +9520,7 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const bot = await svc.emergencyStopBot(req.params.id, getActor(req), req.body?.reason || "OPERATOR_EMERGENCY_STOP");
-      logAudit(req, "VOLUME_BOT_EMERGENCY_STOP", `vbot:${bot.id}`);
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_EMERGENCY_STOP", `vbot:${bot.id}`);
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8775,20 +9530,18 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       const actor = getActor(req);
-      svc.getBotById(req.params.id, actor);
+      await svc.getBotById(req.params.id, actor);
       const bot = await svc.executeBotCycle(req.params.id);
-      dbMgr.saveToFile();
       res.json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.post("/bots/:id/clone", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.post("/bots/:id/clone", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.cloneBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_CLONE", `vbot:${bot.id}`, { sourceBotId: req.params.id });
-      dbMgr.saveToFile();
+      const bot = await svc.cloneBot(req.params.id, getActor(req));
+      await logAudit(req, "VOLUME_BOT_CLONE", `vbot:${bot.id}`, { sourceBotId: req.params.id });
       res.status(201).json({ success: true, bot });
     } catch (err) {
       handleRouteError(res, err);
@@ -8798,17 +9551,16 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
     try {
       const svc = getVolumeService();
       await svc.deleteBot(req.params.id, getActor(req));
-      logAudit(req, "VOLUME_BOT_DELETE", `vbot:${req.params.id}`);
-      dbMgr.saveToFile();
+      await logAudit(req, "VOLUME_BOT_DELETE", `vbot:${req.params.id}`);
       res.json({ success: true, message: "Volume bot deleted and bot-owned open orders cancelled" });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.get("/bots/:id/status", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots/:id/status", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.getBotById(req.params.id, getActor(req));
+      const bot = await svc.getBotById(req.params.id, getActor(req));
       res.json({
         success: true,
         status: bot.status,
@@ -8824,39 +9576,39 @@ function createVolumeExecutionV2Router(dbMgr, authService, complianceService, ge
       handleRouteError(res, err);
     }
   });
-  router.get("/bots/:id/stats", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots/:id/stats", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.getBotById(req.params.id, getActor(req));
+      const bot = await svc.getBotById(req.params.id, getActor(req));
       res.json({ success: true, metrics: bot.metrics });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.get("/bots/:id/history", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots/:id/history", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
       const limit = Number(req.query.limit) || 100;
-      const history = svc.getBotHistory(req.params.id, getActor(req), limit);
+      const history = await svc.getBotHistory(req.params.id, getActor(req), limit);
       res.json({ success: true, ...history });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.get("/bots/:id/risk", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots/:id/risk", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
-      const bot = svc.getBotById(req.params.id, getActor(req));
+      const bot = await svc.getBotById(req.params.id, getActor(req));
       res.json({ success: true, riskState: bot.riskState });
     } catch (err) {
       handleRouteError(res, err);
     }
   });
-  router.get("/bots/:id/logs", requireAuth, requireBotOperatorRole, (req, res) => {
+  router.get("/bots/:id/logs", requireAuth, requireBotOperatorRole, async (req, res) => {
     try {
       const svc = getVolumeService();
       const limit = Number(req.query.limit) || 100;
-      const logs = svc.getBotLogs(req.params.id, getActor(req), limit);
+      const logs = await svc.getBotLogs(req.params.id, getActor(req), limit);
       res.json({ success: true, logs });
     } catch (err) {
       handleRouteError(res, err);
@@ -8891,23 +9643,32 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       return null;
     }
   };
-  const logAudit = (req, action, resource, payload) => {
+  const logAudit = async (req, action, resource, payload) => {
     const actorId = req.user?.userId || "anonymous";
     const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
-    complianceService.logAudit(actorId, action, resource, payload, ip);
+    await complianceService.logAudit(actorId, action, resource, payload, ip);
   };
-  router.get("/health", (_req, res) => {
-    res.json(metricsCollector.getHealth());
+  router.get("/health", async (_req, res) => {
+    try {
+      res.json(await metricsCollector.getHealth());
+    } catch (err) {
+      res.status(500).json({ status: "error", error: err.message });
+    }
   });
-  router.get("/metrics", (_req, res) => {
-    res.setHeader("Content-Type", "text/plain; version=0.0.4");
-    res.send(metricsCollector.getPrometheusMetrics());
+  router.get("/metrics", async (_req, res) => {
+    try {
+      res.setHeader("Content-Type", "text/plain; version=0.0.4");
+      res.send(await metricsCollector.getPrometheusMetrics());
+    } catch (err) {
+      res.status(500).send(`# error ${err.message}
+`);
+    }
   });
-  router.post("/auth/register", (req, res) => {
+  router.post("/auth/register", async (req, res) => {
     try {
       const { email, password, role } = req.body;
-      const user = authService.register(email, password, role);
-      logAudit(req, "USER_REGISTER", `user:${user.id}`, { email });
+      const user = await authService.register(email, password, role);
+      await logAudit(req, "USER_REGISTER", `user:${user.id}`, { email });
       res.json({ success: true, user });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -8922,85 +9683,93 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       maxAge: 9e5
     });
   };
-  router.post("/auth/login", (req, res) => {
+  router.post("/auth/login", async (req, res) => {
     try {
       const { email, password, totpCode } = req.body;
       const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
       const userAgent = req.headers["user-agent"] || "Unknown";
-      const result = authService.login(email, password, ip, userAgent, totpCode);
+      const result = await authService.login(email, password, ip, userAgent, totpCode);
       if (result.accessToken) {
         setAuthTokenCookie(req, res, result.accessToken);
-        logAudit(req, "USER_LOGIN", `user:${result.user?.id}`, { email, ip });
+        await logAudit(req, "USER_LOGIN", `user:${result.user?.id}`, { email, ip });
       }
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(401).json({ success: false, error: err.message });
     }
   });
-  router.post("/auth/login-2fa", (req, res) => {
+  router.post("/auth/login-2fa", async (req, res) => {
     try {
       const { tempToken, totpCode } = req.body;
       const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
       const userAgent = req.headers["user-agent"] || "Unknown";
-      const result = authService.complete2FALogin(tempToken, totpCode, ip, userAgent);
+      const result = await authService.complete2FALogin(tempToken, totpCode, ip, userAgent);
       if (result.accessToken) {
         setAuthTokenCookie(req, res, result.accessToken);
-        logAudit(req, "USER_LOGIN_2FA", `user:${result.user?.id}`, { ip });
+        await logAudit(req, "USER_LOGIN_2FA", `user:${result.user?.id}`, { ip });
       }
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(401).json({ success: false, error: err.message });
     }
   });
-  router.post("/auth/refresh", (req, res) => {
+  router.post("/auth/refresh", async (req, res) => {
     try {
       const { refreshToken } = req.body;
       const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
       const userAgent = req.headers["user-agent"] || "Unknown";
-      const tokens = authService.refreshTokens(refreshToken, ip, userAgent);
+      const tokens = await authService.refreshTokens(refreshToken, ip, userAgent);
       setAuthTokenCookie(req, res, tokens.accessToken);
       res.json({ success: true, ...tokens });
     } catch (err) {
       res.status(401).json({ success: false, error: err.message });
     }
   });
-  router.get("/auth/me", requireAuth, (req, res) => {
-    const user = authService.getUserById(req.user.userId);
+  router.get("/auth/me", requireAuth, async (req, res) => {
+    const user = await authService.getUserById(req.user.userId);
     res.json({ success: true, user });
   });
-  router.post("/auth/logout", requireAuth, (req, res) => {
-    authService.revokeSession(req.user.userId, req.user.sessionId);
+  router.post("/auth/logout", requireAuth, async (req, res) => {
+    await authService.revokeSession(req.user.userId, req.user.sessionId);
     const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
     res.clearCookie("token", { httpOnly: true, secure: isHttps, sameSite: isHttps ? "none" : "lax" });
     res.json({ success: true, message: "Logged out successfully" });
   });
-  router.get("/auth/sessions", requireAuth, (req, res) => {
-    const sessions = authService.listSessions(req.user.userId);
+  router.get("/auth/sessions", requireAuth, async (req, res) => {
+    const sessions = await authService.listSessions(req.user.userId);
     res.json({ success: true, sessions, currentSessionId: req.user.sessionId });
   });
-  router.post("/auth/sessions/revoke", requireAuth, (req, res) => {
+  router.post("/auth/sessions/revoke", requireAuth, async (req, res) => {
     const { sessionId } = req.body;
-    authService.revokeSession(req.user.userId, sessionId);
+    await authService.revokeSession(req.user.userId, sessionId);
     res.json({ success: true, message: "Session revoked" });
   });
-  router.post("/auth/2fa/setup", requireAuth, (req, res) => {
-    const result = authService.setup2FA(req.user.userId);
+  router.post("/auth/2fa/setup", requireAuth, async (req, res) => {
+    const result = await authService.setup2FA(req.user.userId);
     res.json({ success: true, ...result });
   });
-  router.post("/auth/2fa/enable", requireAuth, (req, res) => {
-    const { code } = req.body;
-    authService.enable2FA(req.user.userId, code);
-    logAudit(req, "2FA_ENABLED", `user:${req.user.userId}`);
-    res.json({ success: true, message: "2FA enabled successfully" });
+  router.post("/auth/2fa/enable", requireAuth, async (req, res) => {
+    try {
+      const { code } = req.body;
+      await authService.enable2FA(req.user.userId, code);
+      await logAudit(req, "2FA_ENABLED", `user:${req.user.userId}`);
+      res.json({ success: true, message: "2FA enabled successfully" });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
-  router.post("/auth/2fa/disable", requireAuth, (req, res) => {
-    const { code } = req.body;
-    authService.disable2FA(req.user.userId, code);
-    logAudit(req, "2FA_DISABLED", `user:${req.user.userId}`);
-    res.json({ success: true, message: "2FA disabled successfully" });
+  router.post("/auth/2fa/disable", requireAuth, async (req, res) => {
+    try {
+      const { code } = req.body;
+      await authService.disable2FA(req.user.userId, code);
+      await logAudit(req, "2FA_DISABLED", `user:${req.user.userId}`);
+      res.json({ success: true, message: "2FA disabled successfully" });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
-  router.get("/market/pairs", (_req, res) => {
-    const pairs = dbMgr.query("SELECT * FROM market_pairs ORDER BY is_active DESC, id ASC");
+  router.get("/market/pairs", async (_req, res) => {
+    const pairs = await dbMgr.query("SELECT * FROM market_pairs ORDER BY is_active DESC, id ASC");
     res.json({
       success: true,
       exchange: "SILENTSMILE",
@@ -9027,7 +9796,6 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         isActive: body.isActive,
         tradingStatus: body.tradingStatus
       });
-      dbMgr.saveToFile();
       res.json({ success: true, pair: cfg });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -9060,14 +9828,14 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/market/tickers", (_req, res) => {
-    const tickers = engineManager.getAllTickers();
+  router.get("/market/tickers", async (_req, res) => {
+    const tickers = await engineManager.getAllTickers();
     res.json({ success: true, tickers });
   });
-  router.get("/market/ticker/:pair", (req, res) => {
+  router.get("/market/ticker/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
-      const ticker = engineManager.getTicker(pairId);
+      const ticker = await engineManager.getTicker(pairId);
       res.json({ success: true, ticker });
     } catch (err) {
       res.status(404).json({ success: false, error: err.message });
@@ -9083,17 +9851,17 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/market/trades/:pair", (req, res) => {
+  router.get("/market/trades/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const limit = parseInt(req.query.limit, 10) || 50;
-      const trades = engineManager.getRecentTrades(pairId, limit);
+      const trades = await engineManager.getRecentTrades(pairId, limit);
       res.json({ success: true, trades });
     } catch (err) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/market/klines/:pair", (req, res) => {
+  router.get("/market/klines/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const rawInterval = String(req.query.interval || "1m").trim();
@@ -9108,7 +9876,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       const toSec = req.query.to !== void 0 ? Number(req.query.to) : void 0;
       const countBack = req.query.countBack !== void 0 ? parseInt(String(req.query.countBack), 10) : void 0;
       const limit = req.query.limit !== void 0 ? parseInt(String(req.query.limit), 10) : 300;
-      const result = engineManager.getFormattedCandles(pairId, normalizedInterval, {
+      const result = await engineManager.getFormattedCandles(pairId, normalizedInterval, {
         fromSec: fromSec !== void 0 && Number.isFinite(fromSec) ? fromSec : void 0,
         toSec: toSec !== void 0 && Number.isFinite(toSec) ? toSec : void 0,
         countBack: countBack !== void 0 && Number.isFinite(countBack) ? countBack : void 0,
@@ -9154,9 +9922,6 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         if (r.recorded) recordedCount += 1;
         results.push(r);
       }
-      if (recordedCount > 0) {
-        dbMgr.saveToFile();
-      }
       res.json({
         success: true,
         recordedCount,
@@ -9177,7 +9942,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         amount: parseInt(amount, 10),
         clientOrderId
       });
-      logAudit(req, "PLACE_ORDER", `order:${result.orderId}`, { pairId, side, orderType, price, amount });
+      await logAudit(req, "PLACE_ORDER", `order:${result.orderId}`, { pairId, side, orderType, price, amount });
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -9187,13 +9952,13 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
     try {
       const { pairId, orderId } = req.body;
       await engineManager.cancelOrder(pairId, orderId, req.user.userId);
-      logAudit(req, "CANCEL_ORDER", `order:${orderId}`, { pairId });
+      await logAudit(req, "CANCEL_ORDER", `order:${orderId}`, { pairId });
       res.json({ success: true, message: "Order successfully cancelled" });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/orders/open", requireAuth, (req, res) => {
+  router.get("/orders/open", requireAuth, async (req, res) => {
     const pairId = req.query.pairId ? decodeURIComponent(req.query.pairId) : null;
     let sql = `SELECT * FROM orders WHERE user_id = ? AND status IN ('NEW', 'PARTIALLY_FILLED')`;
     const params = [req.user.userId];
@@ -9202,71 +9967,71 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       params.push(pairId);
     }
     sql += " ORDER BY created_at DESC";
-    const orders = dbMgr.query(sql, params);
+    const orders = await dbMgr.query(sql, params);
     res.json({ success: true, orders });
   });
-  router.get("/orders/history", requireAuth, (req, res) => {
-    const orders = dbMgr.query(
+  router.get("/orders/history", requireAuth, async (req, res) => {
+    const orders = await dbMgr.query(
       `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`,
       [req.user.userId]
     );
     res.json({ success: true, orders });
   });
-  router.get("/wallet/balances", requireAuth, (req, res) => {
-    const balances = ledgerService.getAllBalances(req.user.userId);
+  router.get("/wallet/balances", requireAuth, async (req, res) => {
+    const balances = await ledgerService.getAllBalances(req.user.userId);
     res.json({ success: true, balances });
   });
-  router.get("/wallet/deposit/crypto-address", requireAuth, (req, res) => {
+  router.get("/wallet/deposit/crypto-address", requireAuth, async (req, res) => {
     try {
       const asset = req.query.asset || "BTC";
       const chain = req.query.chain || "Bitcoin";
-      const address = walletService.getOrCreateDepositAddress(req.user.userId, asset, chain);
+      const address = await walletService.getOrCreateDepositAddress(req.user.userId, asset, chain);
       res.json({ success: true, address });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/wallet/deposit/simulate-chain", requireAuth, (req, res) => {
+  router.post("/wallet/deposit/simulate-chain", requireAuth, async (req, res) => {
     try {
       const { address, amount, confirmations } = req.body;
-      const result = walletService.simulateChainDeposit({
+      const result = await walletService.simulateChainDeposit({
         address,
         amount: parseInt(amount, 10),
         confirmations: confirmations || 6
       });
-      logAudit(req, "SIMULATE_CHAIN_DEPOSIT", `address:${address}`, { amount });
+      await logAudit(req, "SIMULATE_CHAIN_DEPOSIT", `address:${address}`, { amount });
       res.json(result);
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/wallet/deposit/va-create", requireAuth, (req, res) => {
+  router.post("/wallet/deposit/va-create", requireAuth, async (req, res) => {
     try {
       const { bankCode } = req.body;
-      const va = walletService.createVirtualAccount(req.user.userId, bankCode || "BCA");
+      const va = await walletService.createVirtualAccount(req.user.userId, bankCode || "BCA");
       res.json({ success: true, virtualAccount: va });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/wallet/deposit/va-simulate-webhook", requireAuth, (req, res) => {
+  router.post("/wallet/deposit/va-simulate-webhook", requireAuth, async (req, res) => {
     try {
       const { virtualAccountNumber, amount } = req.body;
-      const result = walletService.simulateVaPaymentWebhook({
+      const result = await walletService.simulateVaPaymentWebhook({
         virtualAccountNumber,
         paidAmount: parseInt(amount, 10),
         userId: req.user.userId
       });
-      logAudit(req, "SIMULATE_VA_PAYMENT", `va:${virtualAccountNumber}`, { amount });
+      await logAudit(req, "SIMULATE_VA_PAYMENT", `va:${virtualAccountNumber}`, { amount });
       res.json(result);
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/wallet/withdraw", requireAuth, (req, res) => {
+  router.post("/wallet/withdraw", requireAuth, async (req, res) => {
     try {
       const { asset, amount, fee, destinationAddress, destinationBankName, destinationAccountName } = req.body;
-      const result = walletService.requestWithdrawal({
+      const result = await walletService.requestWithdrawal({
         userId: req.user.userId,
         asset,
         amount: parseInt(amount, 10),
@@ -9275,21 +10040,21 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         destinationBankName,
         destinationAccountName
       });
-      logAudit(req, "REQUEST_WITHDRAWAL", `withdrawal:${result.id}`, { asset, amount, destinationAddress });
+      await logAudit(req, "REQUEST_WITHDRAWAL", `withdrawal:${result.id}`, { asset, amount, destinationAddress });
       res.json({ success: true, withdrawal: result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/wallet/withdrawals", requireAuth, (req, res) => {
-    const list = dbMgr.query(
+  router.get("/wallet/withdrawals", requireAuth, async (req, res) => {
+    const list = await dbMgr.query(
       "SELECT * FROM withdrawals WHERE user_id = ? ORDER BY created_at DESC LIMIT 50",
       [req.user.userId]
     );
     res.json({ success: true, withdrawals: list });
   });
-  router.get("/wallet/admin/withdrawals", requireAuth, requireRole("admin"), (_req, res) => {
-    const list = dbMgr.query(
+  router.get("/wallet/admin/withdrawals", requireAuth, requireRole("admin"), async (_req, res) => {
+    const list = await dbMgr.query(
       `SELECT w.*, u.email as user_email, u.name as user_name
        FROM withdrawals w
        JOIN users u ON w.user_id = u.id
@@ -9297,35 +10062,35 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
     );
     res.json({ success: true, withdrawals: list });
   });
-  router.post("/wallet/withdrawals/:id/approve", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/wallet/withdrawals/:id/approve", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { txHash } = req.body;
-      const result = walletService.approveWithdrawal(req.params.id, req.user.userId, txHash);
-      logAudit(req, "APPROVE_WITHDRAWAL", `withdrawal:${req.params.id}`, { txHash });
+      const result = await walletService.approveWithdrawal(req.params.id, req.user.userId, txHash);
+      await logAudit(req, "APPROVE_WITHDRAWAL", `withdrawal:${req.params.id}`, { txHash });
       res.json({ success: true, withdrawal: result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/wallet/withdrawals/:id/reject", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/wallet/withdrawals/:id/reject", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { reason } = req.body;
-      const result = walletService.rejectWithdrawal(req.params.id, req.user.userId, reason || "Rejected by administrator");
-      logAudit(req, "REJECT_WITHDRAWAL", `withdrawal:${req.params.id}`, { reason });
+      const result = await walletService.rejectWithdrawal(req.params.id, req.user.userId, reason || "Rejected by administrator");
+      await logAudit(req, "REJECT_WITHDRAWAL", `withdrawal:${req.params.id}`, { reason });
       res.json({ success: true, withdrawal: result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/assets", (_req, res) => {
+  router.get("/assets", async (_req, res) => {
     try {
-      const assets = dbMgr.query(
+      const assets = await dbMgr.query(
         `SELECT a.*, l.status as listing_status, l.deposit_status as listing_deposit_status, l.withdrawal_status as listing_withdrawal_status
          FROM assets a
          LEFT JOIN listings l ON a.listing_id = l.id
          ORDER BY a.category ASC, a.symbol ASC`
       );
-      const networks = dbMgr.query(
+      const networks = await dbMgr.query(
         `SELECT * FROM asset_networks ORDER BY asset_id ASC, network_name ASC`
       );
       const result = assets.map((a) => {
@@ -9340,14 +10105,14 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.get("/assets/:symbol/networks", (req, res) => {
+  router.get("/assets/:symbol/networks", async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
+      const asset = await dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
       if (!asset) {
         return res.status(404).json({ success: false, error: "Asset not found" });
       }
-      const networks = dbMgr.query(
+      const networks = await dbMgr.query(
         "SELECT * FROM asset_networks WHERE asset_id = ? ORDER BY network_name ASC",
         [asset.id]
       );
@@ -9356,10 +10121,10 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/assets/:symbol/networks", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/assets/:symbol/networks", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
+      const asset = await dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
       if (!asset) {
         return res.status(404).json({ success: false, error: "Asset not found" });
       }
@@ -9384,7 +10149,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       } = req.body;
       const now = Date.now();
       const id = `net_${asset.id}_${networkId}`;
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO asset_networks (
           id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
           decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
@@ -9433,39 +10198,39 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           now
         ]
       );
-      logAudit(req, "CONFIG_ASSET_NETWORK", `asset:${symbol}:${networkId}`, { networkName, chainType, withdrawalFee });
-      const updated = dbMgr.queryOne("SELECT * FROM asset_networks WHERE id = ?", [id]);
+      await logAudit(req, "CONFIG_ASSET_NETWORK", `asset:${symbol}:${networkId}`, { networkName, chainType, withdrawalFee });
+      const updated = await dbMgr.queryOne("SELECT * FROM asset_networks WHERE id = ?", [id]);
       res.json({ success: true, network: updated });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/assets/:symbol/toggle-status", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/assets/:symbol/toggle-status", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
       const { feature, status, networkId } = req.body;
-      const asset = dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
+      const asset = await dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
       if (!asset) return res.status(404).json({ success: false, error: "Asset not found" });
       const now = Date.now();
       if (networkId) {
         const field = feature === "deposit" ? "deposit_status" : "withdrawal_status";
-        dbMgr.execute(
+        await dbMgr.execute(
           `UPDATE asset_networks SET ${field} = ?, updated_at = ? WHERE asset_id = ? AND network_id = ?`,
           [status, now, asset.id, networkId]
         );
       } else {
         const field = feature === "deposit" ? "deposit_enabled" : "withdrawal_enabled";
         const val = status === "OPEN" || status === 1 ? 1 : 0;
-        dbMgr.execute(`UPDATE assets SET ${field} = ?, updated_at = ? WHERE id = ?`, [val, now, asset.id]);
+        await dbMgr.execute(`UPDATE assets SET ${field} = ?, updated_at = ? WHERE id = ?`, [val, now, asset.id]);
       }
-      logAudit(req, "TOGGLE_ASSET_STATUS", `asset:${symbol}`, { feature, status, networkId });
+      await logAudit(req, "TOGGLE_ASSET_STATUS", `asset:${symbol}`, { feature, status, networkId });
       res.json({ success: true, message: `Status updated successfully for ${symbol}` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/wallet/ledger-entries", requireAuth, (req, res) => {
-    const entries = dbMgr.query(
+  router.get("/wallet/ledger-entries", requireAuth, async (req, res) => {
+    const entries = await dbMgr.query(
       `SELECT e.*, t.category, t.description
        FROM ledger_entries e
        JOIN ledger_accounts a ON e.account_id = a.id
@@ -9476,31 +10241,31 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
     );
     res.json({ success: true, entries });
   });
-  router.get("/kyc/me", requireAuth, (req, res) => {
-    const app = kycService.getApplicationByUserId(req.user.userId);
-    const user = authService.getUserById(req.user.userId);
+  router.get("/kyc/me", requireAuth, async (req, res) => {
+    const app = await kycService.getApplicationByUserId(req.user.userId);
+    const user = await authService.getUserById(req.user.userId);
     res.json({ success: true, application: app, kycLevel: user?.kyc_level || 0 });
   });
-  router.post("/kyc/submit", requireAuth, (req, res) => {
+  router.post("/kyc/submit", requireAuth, async (req, res) => {
     try {
       const { fullName, idNumber, idCardUrl, selfieUrl } = req.body;
-      const app = kycService.submitApplication({
+      const app = await kycService.submitApplication({
         userId: req.user.userId,
         fullName,
         idNumber,
         idCardUrl,
         selfieUrl
       });
-      logAudit(req, "SUBMIT_KYC", `kyc:${app.id}`, { fullName, idNumber });
+      await logAudit(req, "SUBMIT_KYC", `kyc:${app.id}`, { fullName, idNumber });
       res.json({ success: true, application: app });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/kyc/sumsub-webhook", (req, res) => {
+  router.post("/kyc/sumsub-webhook", async (req, res) => {
     try {
       const { vendorReference, reviewResult, moderationComment } = req.body;
-      const result = kycService.simulateSumsubWebhook({
+      const result = await kycService.simulateSumsubWebhook({
         vendorReference,
         reviewResult,
         moderationComment
@@ -9510,68 +10275,68 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/keys/create", requireAuth, (req, res) => {
+  router.post("/keys/create", requireAuth, async (req, res) => {
     try {
       const { permissions, ipWhitelist, rateLimitRpm } = req.body;
-      const key = apiKeyService.createApiKey(
+      const key = await apiKeyService.createApiKey(
         req.user.userId,
         permissions,
         ipWhitelist,
         parseInt(rateLimitRpm || "120", 10)
       );
-      logAudit(req, "CREATE_API_KEY", `key:${key.keyId}`);
+      await logAudit(req, "CREATE_API_KEY", `key:${key.keyId}`);
       res.json({ success: true, apiKey: key });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/keys", requireAuth, (req, res) => {
-    const keys = apiKeyService.listApiKeys(req.user.userId);
+  router.get("/keys", requireAuth, async (req, res) => {
+    const keys = await apiKeyService.listApiKeys(req.user.userId);
     res.json({ success: true, keys });
   });
-  router.post("/keys/revoke", requireAuth, (req, res) => {
+  router.post("/keys/revoke", requireAuth, async (req, res) => {
     const { keyId } = req.body;
-    apiKeyService.revokeApiKey(req.user.userId, keyId);
-    logAudit(req, "REVOKE_API_KEY", `key:${keyId}`);
+    await apiKeyService.revokeApiKey(req.user.userId, keyId);
+    await logAudit(req, "REVOKE_API_KEY", `key:${keyId}`);
     res.json({ success: true, message: "API key revoked" });
   });
-  router.get("/admin/users", requireAuth, requireRole("admin"), (_req, res) => {
-    const users = dbMgr.query(
+  router.get("/admin/users", requireAuth, requireRole("admin"), async (_req, res) => {
+    const users = await dbMgr.query(
       "SELECT id, email, role, status, kyc_level, totp_enabled, daily_withdraw_limit_idr, created_at FROM users ORDER BY created_at DESC LIMIT 200"
     );
     res.json({ success: true, users });
   });
-  router.post("/admin/users/freeze", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/users/freeze", requireAuth, requireRole("admin"), async (req, res) => {
     const { targetUserId, reason } = req.body;
-    complianceService.freezeAccount(targetUserId, reason || "Compliance Hold", req.user.userId, req.ip);
+    await complianceService.freezeAccount(targetUserId, reason || "Compliance Hold", req.user.userId, req.ip);
     res.json({ success: true, message: `Account ${targetUserId} has been frozen` });
   });
-  router.post("/admin/users/unfreeze", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/users/unfreeze", requireAuth, requireRole("admin"), async (req, res) => {
     const { targetUserId, reason } = req.body;
-    complianceService.unfreezeAccount(targetUserId, reason || "Hold Released", req.user.userId, req.ip);
+    await complianceService.unfreezeAccount(targetUserId, reason || "Hold Released", req.user.userId, req.ip);
     res.json({ success: true, message: `Account ${targetUserId} has been un-frozen` });
   });
-  router.get("/admin/kyc/pending", requireAuth, requireRole("admin"), (_req, res) => {
-    const pending = kycService.getPendingApplications();
+  router.get("/admin/kyc/pending", requireAuth, requireRole("admin"), async (_req, res) => {
+    const pending = await kycService.getPendingApplications();
     res.json({ success: true, applications: pending });
   });
-  router.post("/admin/kyc/review", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/kyc/review", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { applicationId, decision, rejectReason } = req.body;
-      const updated = kycService.reviewApplication({
+      const updated = await kycService.reviewApplication({
         applicationId,
         reviewerId: req.user.userId,
         decision,
         rejectReason
       });
-      logAudit(req, "REVIEW_KYC", `kyc:${applicationId}`, { decision, rejectReason });
+      await logAudit(req, "REVIEW_KYC", `kyc:${applicationId}`, { decision, rejectReason });
       res.json({ success: true, application: updated });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/admin/withdrawals/pending", requireAuth, requireRole("admin"), (_req, res) => {
-    const pending = dbMgr.query(
+  router.get("/admin/withdrawals/pending", requireAuth, requireRole("admin"), async (_req, res) => {
+    const pending = await dbMgr.query(
       `SELECT w.*, u.email, u.kyc_level
        FROM withdrawals w
        JOIN users u ON w.user_id = u.id
@@ -9579,149 +10344,149 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
     );
     res.json({ success: true, withdrawals: pending });
   });
-  router.post("/admin/withdrawals/approve", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/withdrawals/approve", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { withdrawalId, txHash } = req.body;
-      const updated = walletService.approveWithdrawal(withdrawalId, req.user.userId, txHash);
-      logAudit(req, "APPROVE_WITHDRAWAL", `withdrawal:${withdrawalId}`, { txHash });
+      const updated = await walletService.approveWithdrawal(withdrawalId, req.user.userId, txHash);
+      await logAudit(req, "APPROVE_WITHDRAWAL", `withdrawal:${withdrawalId}`, { txHash });
       res.json({ success: true, withdrawal: updated });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/admin/withdrawals/reject", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/withdrawals/reject", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { withdrawalId, reason } = req.body;
-      const updated = walletService.rejectWithdrawal(withdrawalId, req.user.userId, reason || "Rejected by admin");
-      logAudit(req, "REJECT_WITHDRAWAL", `withdrawal:${withdrawalId}`, { reason });
+      const updated = await walletService.rejectWithdrawal(withdrawalId, req.user.userId, reason || "Rejected by admin");
+      await logAudit(req, "REJECT_WITHDRAWAL", `withdrawal:${withdrawalId}`, { reason });
       res.json({ success: true, withdrawal: updated });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/admin/pairs/halt", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/pairs/halt", requireAuth, requireRole("admin"), async (req, res) => {
     const { pairId, status } = req.body;
-    engineManager.setTradingStatus(pairId, status);
-    logAudit(req, "HALT_PAIR", `pair:${pairId}`, { status });
+    await engineManager.setTradingStatus(pairId, status);
+    await logAudit(req, "HALT_PAIR", `pair:${pairId}`, { status });
     res.json({ success: true, message: `Pair ${pairId} status updated to ${status}` });
   });
-  router.post("/admin/pairs/fees", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/pairs/fees", requireAuth, requireRole("admin"), async (req, res) => {
     const { pairId, makerBps, takerBps } = req.body;
-    engineManager.updateFees(pairId, parseInt(makerBps, 10), parseInt(takerBps, 10));
-    logAudit(req, "UPDATE_FEES", `pair:${pairId}`, { makerBps, takerBps });
+    await engineManager.updateFees(pairId, parseInt(makerBps, 10), parseInt(takerBps, 10));
+    await logAudit(req, "UPDATE_FEES", `pair:${pairId}`, { makerBps, takerBps });
     res.json({ success: true, message: `Pair ${pairId} fees updated to ${makerBps}/${takerBps} bps` });
   });
-  router.get("/admin/audit-logs", requireAuth, requireRole("admin"), (_req, res) => {
-    const logs = complianceService.getAuditLogs(100);
+  router.get("/admin/audit-logs", requireAuth, requireRole("admin"), async (_req, res) => {
+    const logs = await complianceService.getAuditLogs(100);
     res.json({ success: true, logs });
   });
-  router.get("/admin/compliance-alerts", requireAuth, requireRole("admin"), (_req, res) => {
-    const alerts = complianceService.scanSuspiciousActivities();
+  router.get("/admin/compliance-alerts", requireAuth, requireRole("admin"), async (_req, res) => {
+    const alerts = await complianceService.scanSuspiciousActivities();
     res.json({ success: true, alerts });
   });
-  router.get("/admin/compliance-report", requireAuth, requireRole("admin"), (req, res) => {
+  router.get("/admin/compliance-report", requireAuth, requireRole("admin"), async (req, res) => {
     const type = (req.query.type || "TRADES").toUpperCase();
-    const csvData = complianceService.generateComplianceReport(type);
+    const csvData = await complianceService.generateComplianceReport(type);
     res.setHeader("Content-Type", "text/csv");
     res.setHeader("Content-Disposition", `attachment; filename=compliance_${type.toLowerCase()}_${Date.now()}.csv`);
     res.send(csvData);
   });
-  router.get("/admin/ledger-audit", requireAuth, requireRole("admin"), (_req, res) => {
-    const audit = ledgerService.verifyLedgerIntegrity();
+  router.get("/admin/ledger-audit", requireAuth, requireRole("admin"), async (_req, res) => {
+    const audit = await ledgerService.verifyLedgerIntegrity();
     res.json({ success: true, audit });
   });
-  router.get("/listings", (_req, res) => {
+  router.get("/listings", async (_req, res) => {
     try {
-      const listings = listingService.getAllListings();
+      const listings = await listingService.getAllListings();
       res.json({ success: true, listings });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.get("/listings/:id", (req, res) => {
+  router.get("/listings/:id", async (req, res) => {
     try {
-      const listing = listingService.getListingById(req.params.id);
+      const listing = await listingService.getListingById(req.params.id);
       if (!listing) return res.status(404).json({ success: false, error: "Listing not found" });
       res.json({ success: true, listing });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/pair", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/listings/pair", requireAuth, requireRole("admin"), async (req, res) => {
     try {
-      const listing = listingService.createMarketPairDraft({
+      const listing = await listingService.createMarketPairDraft({
         ...req.body,
         actorId: req.user.userId
       });
-      logAudit(req, "CREATE_MARKET_PAIR", `pair:${listing.market_id}`, req.body);
+      await logAudit(req, "CREATE_MARKET_PAIR", `pair:${listing.market_id}`, req.body);
       res.json({ success: true, listing });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/:id/review", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/listings/:id/review", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { action, reason } = req.body;
-      const listing = listingService.reviewListing(req.params.id, action, req.user.userId, reason);
-      logAudit(req, `LISTING_REVIEW_${action.toUpperCase()}`, `listing:${req.params.id}`, { reason });
+      const listing = await listingService.reviewListing(req.params.id, action, req.user.userId, reason);
+      await logAudit(req, `LISTING_REVIEW_${action.toUpperCase()}`, `listing:${req.params.id}`, { reason });
       res.json({ success: true, listing });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/:id/schedule", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/listings/:id/schedule", requireAuth, requireRole("admin"), async (req, res) => {
     try {
-      const listing = listingService.scheduleListing(req.params.id, {
+      const listing = await listingService.scheduleListing(req.params.id, {
         ...req.body,
         actorId: req.user.userId
       });
-      logAudit(req, "SCHEDULE_LISTING", `listing:${req.params.id}`, req.body);
+      await logAudit(req, "SCHEDULE_LISTING", `listing:${req.params.id}`, req.body);
       res.json({ success: true, listing });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/:id/allocate-funding", requireAuth, (req, res) => {
+  router.post("/listings/:id/allocate-funding", requireAuth, async (req, res) => {
     try {
       if (req.user?.role !== "admin" && req.user?.role !== "market_maker") {
         return res.status(403).json({ success: false, error: "Unauthorized" });
       }
       const { asset, amount, idempotencyKey } = req.body;
-      const result = listingService.allocateTreasuryFunding(
+      const result = await listingService.allocateTreasuryFunding(
         req.params.id,
         asset,
         parseInt(amount, 10),
         req.user.userId,
         idempotencyKey || `alloc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       );
-      logAudit(req, "ALLOCATE_MM_FUNDING", `listing:${req.params.id}`, { asset, amount });
+      await logAudit(req, "ALLOCATE_MM_FUNDING", `listing:${req.params.id}`, { asset, amount });
       res.json(result);
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/:id/toggle-access", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/listings/:id/toggle-access", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { feature, status } = req.body;
-      const listing = listingService.toggleFeatureAccess(req.params.id, feature, status, req.user.userId);
-      logAudit(req, "TOGGLE_FEATURE_ACCESS", `listing:${req.params.id}`, { feature, status });
+      const listing = await listingService.toggleFeatureAccess(req.params.id, feature, status, req.user.userId);
+      await logAudit(req, "TOGGLE_FEATURE_ACCESS", `listing:${req.params.id}`, { feature, status });
       res.json({ success: true, listing });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/listings/reconcile", (_req, res) => {
+  router.post("/listings/reconcile", async (_req, res) => {
     try {
-      const transitions = listingService.reconcileSchedules();
+      const transitions = await listingService.reconcileSchedules();
       res.json({ success: true, transitions });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.get("/assets", (_req, res) => {
+  router.get("/assets", async (_req, res) => {
     try {
-      const assets = dbMgr.query("SELECT * FROM assets ORDER BY created_at ASC");
-      const networks = dbMgr.query("SELECT * FROM asset_networks ORDER BY created_at ASC");
+      const assets = await dbMgr.query("SELECT * FROM assets ORDER BY created_at ASC");
+      const networks = await dbMgr.query("SELECT * FROM asset_networks ORDER BY created_at ASC");
       const fullAssets = assets.map((a) => ({
         ...a,
         networks: networks.filter((n) => n.asset_id === a.id)
@@ -9731,7 +10496,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/assets", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/assets", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const {
         symbol,
@@ -9757,13 +10522,13 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         return res.status(400).json({ success: false, error: "Simbol dan nama aset wajib diisi." });
       }
       const cleanSymbol = symbol.trim().toUpperCase();
-      const existing = dbMgr.queryOne("SELECT id FROM assets WHERE symbol = ?", [cleanSymbol]);
+      const existing = await dbMgr.queryOne("SELECT id FROM assets WHERE symbol = ?", [cleanSymbol]);
       if (existing) {
         return res.status(400).json({ success: false, error: `Aset dengan simbol ${cleanSymbol} sudah terdaftar.` });
       }
       const assetId = `ast_${cleanSymbol.toLowerCase()}`;
       const now = Date.now();
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO assets (
           id, symbol, name, decimals, category, color, deposit_enabled, withdrawal_enabled,
           primary_chain, token_standard, contract_address, total_supply, max_supply, circulating_supply,
@@ -9795,7 +10560,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       );
       if (initialNetwork) {
         const netId = initialNetwork.networkId || `${cleanSymbol.toLowerCase()}-default`;
-        dbMgr.execute(
+        await dbMgr.execute(
           `INSERT INTO asset_networks (
             id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
             decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
@@ -9824,8 +10589,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           ]
         );
       }
-      logAudit(req, "CREATE_BASE_ASSET", `asset:${cleanSymbol}`, { symbol: cleanSymbol, name });
-      dbMgr.saveToFile();
+      await logAudit(req, "CREATE_BASE_ASSET", `asset:${cleanSymbol}`, { symbol: cleanSymbol, name });
       res.json({
         success: true,
         asset: {
@@ -9843,10 +10607,10 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.put("/assets/:symbol", requireAuth, requireRole("admin"), (req, res) => {
+  router.put("/assets/:symbol", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const existing = dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
+      const existing = await dbMgr.queryOne("SELECT * FROM assets WHERE symbol = ?", [symbol]);
       if (!existing) {
         return res.status(404).json({ success: false, error: `Aset ${symbol} tidak ditemukan.` });
       }
@@ -9869,7 +10633,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         status
       } = req.body;
       const now = Date.now();
-      dbMgr.execute(
+      await dbMgr.execute(
         `UPDATE assets SET
           name = COALESCE(?, name),
           category = COALESCE(?, category),
@@ -9910,17 +10674,16 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           symbol
         ]
       );
-      logAudit(req, "UPDATE_BASE_ASSET", `asset:${symbol}`, req.body);
-      dbMgr.saveToFile();
+      await logAudit(req, "UPDATE_BASE_ASSET", `asset:${symbol}`, req.body);
       res.json({ success: true, message: `Aset ${symbol} berhasil diperbarui.` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/assets/:symbol/networks", (req, res) => {
+  router.get("/assets/:symbol/networks", async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const networks = dbMgr.query(
+      const networks = await dbMgr.query(
         "SELECT an.* FROM asset_networks an JOIN assets a ON an.asset_id = a.id WHERE a.symbol = ?",
         [symbol]
       );
@@ -9929,20 +10692,37 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/assets/:symbol/networks", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/assets/:symbol/networks", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
-      const asset = dbMgr.queryOne("SELECT id FROM assets WHERE symbol = ?", [symbol]);
+      const asset = await dbMgr.queryOne("SELECT id FROM assets WHERE symbol = ?", [symbol]);
       if (!asset) return res.status(404).json({ success: false, error: "Aset tidak ditemukan" });
       const n = req.body;
       const now = Date.now();
-      dbMgr.execute(
-        `INSERT OR REPLACE INTO asset_networks (
+      await dbMgr.execute(
+        `INSERT INTO asset_networks (
           id, asset_id, network_id, network_name, chain_type, native_currency, contract_address,
           decimals, min_deposit, deposit_confirmations, deposit_status, withdrawal_status,
           withdrawal_fee, min_withdrawal, is_memo_required, explorer_tx_url, explorer_address_url,
           rpc_endpoint, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(asset_id, network_id) DO UPDATE SET
+          network_name = excluded.network_name,
+          chain_type = excluded.chain_type,
+          native_currency = excluded.native_currency,
+          contract_address = excluded.contract_address,
+          decimals = excluded.decimals,
+          min_deposit = excluded.min_deposit,
+          deposit_confirmations = excluded.deposit_confirmations,
+          deposit_status = excluded.deposit_status,
+          withdrawal_status = excluded.withdrawal_status,
+          withdrawal_fee = excluded.withdrawal_fee,
+          min_withdrawal = excluded.min_withdrawal,
+          is_memo_required = excluded.is_memo_required,
+          explorer_tx_url = excluded.explorer_tx_url,
+          explorer_address_url = excluded.explorer_address_url,
+          rpc_endpoint = excluded.rpc_endpoint,
+          updated_at = excluded.updated_at`,
         [
           `net_${asset.id}_${n.networkId}`,
           asset.id,
@@ -9966,44 +10746,34 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           now
         ]
       );
-      dbMgr.saveToFile();
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/assets/:symbol/toggle-status", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/assets/:symbol/toggle-status", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const symbol = req.params.symbol.toUpperCase();
       const { feature, enabled } = req.body;
       const col = feature === "deposit" ? "deposit_enabled" : "withdrawal_enabled";
-      dbMgr.execute(`UPDATE assets SET ${col} = ?, updated_at = ? WHERE symbol = ?`, [
+      await dbMgr.execute(`UPDATE assets SET ${col} = ?, updated_at = ? WHERE symbol = ?`, [
         enabled ? 1 : 0,
         Date.now(),
         symbol
       ]);
-      dbMgr.saveToFile();
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/wallet/admin/withdrawals", requireAuth, requireRole("admin"), (_req, res) => {
-    try {
-      const withdrawals = dbMgr.query("SELECT * FROM ledger_transactions WHERE transaction_type = ? ORDER BY timestamp DESC LIMIT 100", ["WITHDRAWAL"]);
-      res.json({ success: true, withdrawals });
-    } catch (err) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-  router.get("/mm/bots", requireAuth, (req, res) => {
+  router.get("/mm/bots", requireAuth, async (req, res) => {
     try {
       const user = req.user;
       let bots;
       if (user.role === "admin") {
-        bots = dbMgr.query("SELECT * FROM mm_bots ORDER BY updated_at DESC");
+        bots = await dbMgr.query("SELECT * FROM mm_bots ORDER BY updated_at DESC");
       } else {
-        bots = dbMgr.query("SELECT * FROM mm_bots WHERE account_id = ? ORDER BY updated_at DESC", [user.userId]);
+        bots = await dbMgr.query("SELECT * FROM mm_bots WHERE account_id = ? ORDER BY updated_at DESC", [user.userId]);
       }
       const parsed = bots.map((b) => ({
         ...b,
@@ -10016,7 +10786,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/mm/bots", requireAuth, (req, res) => {
+  router.post("/mm/bots", requireAuth, async (req, res) => {
     try {
       const user = req.user;
       if (user.role !== "admin" && user.role !== "market_maker") {
@@ -10045,13 +10815,28 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       const now = Date.now();
       const targetAccountId = accountId || (user.role === "admin" ? "usr_mm_01" : user.userId);
       const botStatus = initialStatus === "RUNNING" ? "RUNNING" : "STOPPED";
-      dbMgr.execute(
-        `INSERT OR REPLACE INTO mm_bots (
+      await dbMgr.execute(
+        `INSERT INTO mm_bots (
           id, name, strategy, account_id, api_key_id, target_market_symbol,
           mapping_config_json, depth_config_json, risk_profile_json, status,
           dry_run, min_reprice_interval_ms, min_price_change_bps, target_spread_bps,
           version, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET
+          name = excluded.name,
+          strategy = excluded.strategy,
+          account_id = excluded.account_id,
+          api_key_id = excluded.api_key_id,
+          target_market_symbol = excluded.target_market_symbol,
+          mapping_config_json = excluded.mapping_config_json,
+          depth_config_json = excluded.depth_config_json,
+          risk_profile_json = excluded.risk_profile_json,
+          status = excluded.status,
+          dry_run = excluded.dry_run,
+          min_reprice_interval_ms = excluded.min_reprice_interval_ms,
+          min_price_change_bps = excluded.min_price_change_bps,
+          target_spread_bps = excluded.target_spread_bps,
+          updated_at = excluded.updated_at`,
         [
           botId,
           name.trim(),
@@ -10072,16 +10857,15 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           now
         ]
       );
-      logAudit(req, "CREATE_MM_BOT", `bot:${botId}`, { name, targetMarketSymbol });
-      dbMgr.saveToFile();
+      await logAudit(req, "CREATE_MM_BOT", `bot:${botId}`, { name, targetMarketSymbol });
       res.json({ success: true, botId, message: "Bot successfully created and configured" });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.put("/mm/bots/:id", requireAuth, (req, res) => {
+  router.put("/mm/bots/:id", requireAuth, async (req, res) => {
     try {
-      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      const bot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: "Bot not found" });
       const {
         name,
@@ -10095,7 +10879,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         targetSpreadBps,
         dryRun
       } = req.body;
-      dbMgr.execute(
+      await dbMgr.execute(
         `UPDATE mm_bots
          SET name = COALESCE(?, name),
              strategy = COALESCE(?, strategy),
@@ -10125,8 +10909,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           req.params.id
         ]
       );
-      logAudit(req, "UPDATE_MM_BOT", `bot:${req.params.id}`, { name, targetMarketSymbol });
-      dbMgr.saveToFile();
+      await logAudit(req, "UPDATE_MM_BOT", `bot:${req.params.id}`, { name, targetMarketSymbol });
       res.json({ success: true, message: "Bot configuration updated" });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10134,13 +10917,13 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   });
   router.delete("/mm/bots/:id", requireAuth, async (req, res) => {
     try {
-      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      const bot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: "Bot not found" });
       try {
         const supervisor = WorkerSupervisor.getInstance();
         await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
       } catch {
-        const openOrds = dbMgr.query(
+        const openOrds = await dbMgr.query(
           "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
           [bot.account_id, bot.target_market_symbol]
         );
@@ -10151,9 +10934,8 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           }
         }
       }
-      dbMgr.execute("DELETE FROM mm_bots WHERE id = ?", [req.params.id]);
-      logAudit(req, "DELETE_MM_BOT", `bot:${req.params.id}`, { name: bot.name });
-      dbMgr.saveToFile();
+      await dbMgr.execute("DELETE FROM mm_bots WHERE id = ?", [req.params.id]);
+      await logAudit(req, "DELETE_MM_BOT", `bot:${req.params.id}`, { name: bot.name });
       res.json({ success: true, message: "Bot deleted" });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10162,7 +10944,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   router.post("/mm/bots/:id/lifecycle", requireAuth, async (req, res) => {
     try {
       const { action } = req.body;
-      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      const bot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
       if (!bot) return res.status(404).json({ success: false, error: "Bot not found" });
       let nextStatus = bot.status;
       if (action === "START" || action === "RESUME") nextStatus = "RUNNING";
@@ -10173,7 +10955,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           const supervisor = WorkerSupervisor.getInstance();
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
         } catch {
-          const openOrds = dbMgr.query(
+          const openOrds = await dbMgr.query(
             "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
             [bot.account_id, bot.target_market_symbol]
           );
@@ -10185,8 +10967,8 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           }
         }
       }
-      dbMgr.execute(
-        "UPDATE mm_bots SET status = ?, active_open_orders_count = CASE WHEN ? != 'RUNNING' THEN 0 ELSE active_open_orders_count END, error_message = NULL, updated_at = ? WHERE id = ?",
+      await dbMgr.execute(
+        `UPDATE mm_bots SET status = ?, active_open_orders_count = CASE WHEN CAST(? AS TEXT) != 'RUNNING' THEN 0 ELSE active_open_orders_count END, error_message = NULL, updated_at = ? WHERE id = ?`,
         [nextStatus, nextStatus, Date.now(), req.params.id]
       );
       if (nextStatus === "RUNNING") {
@@ -10196,7 +10978,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           });
         } catch {
           try {
-            jobQueue.enqueueJob({
+            await jobQueue.enqueueJob({
               botId: bot.id,
               botType: "MM_BOT_TICK",
               userId: bot.account_id,
@@ -10207,8 +10989,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           }
         }
       }
-      logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
-      dbMgr.saveToFile();
+      await logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
       res.json({ success: true, status: nextStatus, message: `Bot status updated to ${nextStatus}` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10216,7 +10997,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   });
   router.post("/mm/bots/emergency-stop", requireAuth, async (req, res) => {
     try {
-      const runningBots = dbMgr.query("SELECT * FROM mm_bots WHERE status = 'RUNNING'");
+      const runningBots = await dbMgr.query("SELECT * FROM mm_bots WHERE status = 'RUNNING'");
       try {
         const supervisor = WorkerSupervisor.getInstance();
         for (const bot of runningBots) {
@@ -10224,7 +11005,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         }
       } catch {
         for (const bot of runningBots) {
-          const openOrds = dbMgr.query(
+          const openOrds = await dbMgr.query(
             "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
             [bot.account_id, bot.target_market_symbol]
           );
@@ -10236,25 +11017,24 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           }
         }
       }
-      dbMgr.execute(
+      await dbMgr.execute(
         "UPDATE mm_bots SET status = 'STOPPED', active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ?",
         [Date.now()]
       );
-      logAudit(req, "GLOBAL_EMERGENCY_STOP", "mm_bots:all", { stoppedCount: runningBots.length });
-      dbMgr.saveToFile();
+      await logAudit(req, "GLOBAL_EMERGENCY_STOP", "mm_bots:all", { stoppedCount: runningBots.length });
       res.json({ success: true, stoppedCount: runningBots.length });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/mm/bots/:id/clone", requireAuth, (req, res) => {
+  router.post("/mm/bots/:id/clone", requireAuth, async (req, res) => {
     try {
-      const sourceBot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      const sourceBot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
       if (!sourceBot) return res.status(404).json({ success: false, error: "Source bot not found" });
       const newBotId = `bot_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const now = Date.now();
       const clonedName = `${sourceBot.name} (Clone)`;
-      dbMgr.execute(
+      await dbMgr.execute(
         `INSERT INTO mm_bots (
           id, name, strategy, account_id, api_key_id, target_market_symbol,
           mapping_config_json, depth_config_json, risk_profile_json, status,
@@ -10279,8 +11059,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           now
         ]
       );
-      logAudit(req, "CLONE_MM_BOT", `bot:${newBotId}`, { sourceBotId: req.params.id });
-      dbMgr.saveToFile();
+      await logAudit(req, "CLONE_MM_BOT", `bot:${newBotId}`, { sourceBotId: req.params.id });
       res.json({ success: true, botId: newBotId, message: `Bot successfully cloned as ${clonedName}` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10289,7 +11068,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   router.get("/mm/fx-rate", async (_req, res) => {
     try {
       const now = Date.now();
-      const latestFx = dbMgr.queryOne("SELECT * FROM fx_rates ORDER BY created_at DESC LIMIT 1");
+      const latestFx = await dbMgr.queryOne("SELECT * FROM fx_rates ORDER BY created_at DESC LIMIT 1");
       if (latestFx && latestFx.source === "MANUAL_ADMIN" && Number(latestFx.expires_at) > now) {
         return res.json({
           success: true,
@@ -10324,7 +11103,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/mm/fx-rate", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/mm/fx-rate", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const { rate, source, durationHours } = req.body;
       const numRate = Number(rate);
@@ -10333,7 +11112,7 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       }
       const now = Date.now();
       const expiresAt = now + (durationHours || 24) * 36e5;
-      dbMgr.execute(
+      await dbMgr.execute(
         "INSERT INTO fx_rates (id, source, pair, rate, expires_at, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [`fx_${now}`, source || "MANUAL_ADMIN", "USDT/IDR", numRate, expiresAt, req.user.userId, now]
       );
@@ -10342,16 +11121,15 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         mdProvider?.setFxRate(numRate, source || "MANUAL_ADMIN", req.user.userId);
       } catch {
       }
-      logAudit(req, "SET_MANUAL_FX_RATE", "USDT/IDR", { rate: numRate, source, expiresAt });
-      dbMgr.saveToFile();
+      await logAudit(req, "SET_MANUAL_FX_RATE", "USDT/IDR", { rate: numRate, source, expiresAt });
       res.json({ success: true, rate: numRate, expiresAt });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/mm/cryptographic-audit", requireAuth, (req, res) => {
+  router.get("/mm/cryptographic-audit", requireAuth, async (_req, res) => {
     try {
-      const logs = dbMgr.query("SELECT * FROM cryptographic_audit_logs ORDER BY log_index DESC LIMIT 100");
+      const logs = await dbMgr.query("SELECT * FROM cryptographic_audit_logs ORDER BY log_index DESC LIMIT 100");
       res.json({ success: true, logs });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -10378,12 +11156,14 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       });
     }
   });
-  router.get("/mm/workers/status", requireAuth, (_req, res) => {
+  router.get("/mm/workers/status", requireAuth, async (_req, res) => {
     try {
       const mdProvider = resolveMarketDataProvider();
-      const heartbeats = heartbeatService.listHeartbeats();
-      const queueStats = jobQueue.getQueueStats();
-      const outboxStats = outboxService.getStats();
+      const [heartbeats, queueStats, outboxStats] = await Promise.all([
+        heartbeatService.listHeartbeats(),
+        jobQueue.getQueueStats(),
+        outboxService.getStats()
+      ]);
       if (mdProvider) {
         return res.json({
           success: true,
@@ -10414,31 +11194,36 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       });
     }
   });
-  router.get("/admin/workers/status", requireAuth, requireRole("admin"), (_req, res) => {
+  router.get("/admin/workers/status", requireAuth, requireRole("admin"), async (_req, res) => {
     try {
+      const [heartbeats, queueStats, outboxStats] = await Promise.all([
+        heartbeatService.listHeartbeats(),
+        jobQueue.getQueueStats(),
+        outboxService.getStats()
+      ]);
       res.json({
         success: true,
-        heartbeats: heartbeatService.listHeartbeats(),
-        queueStats: jobQueue.getQueueStats(),
-        outboxStats: outboxService.getStats()
+        heartbeats,
+        queueStats,
+        outboxStats
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.get("/admin/workers/dead-letter", requireAuth, requireRole("admin"), (req, res) => {
+  router.get("/admin/workers/dead-letter", requireAuth, requireRole("admin"), async (req, res) => {
     try {
       const limit = Number(req.query.limit || 100);
-      res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
+      res.json({ success: true, jobs: await jobQueue.listDeadLetterJobs(limit) });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.post("/admin/workers/dead-letter/:id/requeue", requireAuth, requireRole("admin"), (req, res) => {
+  router.post("/admin/workers/dead-letter/:id/requeue", requireAuth, requireRole("admin"), async (req, res) => {
     try {
-      const job = jobQueue.requeueDeadLetterJob(req.params.id);
+      const job = await jobQueue.requeueDeadLetterJob(req.params.id);
       if (!job) return res.status(404).json({ success: false, error: "Dead-letter job not found" });
-      logAudit(req, "REQUEUE_DEAD_LETTER_JOB", `bjob:${req.params.id}`);
+      await logAudit(req, "REQUEUE_DEAD_LETTER_JOB", `bjob:${req.params.id}`);
       res.json({ success: true, job });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10478,14 +11263,14 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
 import { Router as Router3 } from "express";
 
 // src/server/isolation/internalAuth.ts
-import crypto12 from "node:crypto";
+import crypto13 from "node:crypto";
 var ephemeralRuntimeSecret = null;
 function getInternalServiceSecret() {
   if (process.env.INTERNAL_SERVICE_SECRET && process.env.INTERNAL_SERVICE_SECRET.trim().length >= 16) {
     return process.env.INTERNAL_SERVICE_SECRET.trim();
   }
   if (!ephemeralRuntimeSecret) {
-    ephemeralRuntimeSecret = crypto12.randomBytes(32).toString("hex");
+    ephemeralRuntimeSecret = crypto13.randomBytes(32).toString("hex");
   }
   return ephemeralRuntimeSecret;
 }
@@ -10501,9 +11286,9 @@ function buildInternalAuthHeaders(serviceRole, method, urlPath, bodyPayload) {
   const secret = getInternalServiceSecret();
   const timestamp = String(Date.now());
   const bodyStr = method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD" ? "" : canonicalInternalBodyString(bodyPayload);
-  const bodyHash = crypto12.createHash("sha256").update(bodyStr).digest("hex");
+  const bodyHash = crypto13.createHash("sha256").update(bodyStr).digest("hex");
   const signingString = `${serviceRole}:${timestamp}:${method.toUpperCase()}:${urlPath}:${bodyHash}`;
-  const signature = crypto12.createHmac("sha256", secret).update(signingString).digest("hex");
+  const signature = crypto13.createHmac("sha256", secret).update(signingString).digest("hex");
   return {
     "x-internal-service-role": serviceRole,
     "x-internal-timestamp": timestamp,
@@ -10517,15 +11302,15 @@ function verifyInternalSignature(params) {
     return false;
   }
   const secret = getInternalServiceSecret();
-  const bodyHash = crypto12.createHash("sha256").update(params.bodyStr).digest("hex");
+  const bodyHash = crypto13.createHash("sha256").update(params.bodyStr).digest("hex");
   const signingString = `${params.role}:${params.timestamp}:${params.method.toUpperCase()}:${params.urlPath}:${bodyHash}`;
-  const expected = crypto12.createHmac("sha256", secret).update(signingString).digest("hex");
+  const expected = crypto13.createHmac("sha256", secret).update(signingString).digest("hex");
   const sigBuf = Buffer.from(params.signature, "utf8");
   const expBuf = Buffer.from(expected, "utf8");
   if (sigBuf.length !== expBuf.length) {
     return false;
   }
-  return crypto12.timingSafeEqual(sigBuf, expBuf);
+  return crypto13.timingSafeEqual(sigBuf, expBuf);
 }
 function requireInternalAuth(req, res, next) {
   const role = String(req.headers["x-internal-service-role"] || "");
@@ -10615,14 +11400,13 @@ function createInternalRouter(deps) {
         orderId,
         clientOrderId
       });
-      outboxService.enqueue({
+      await outboxService.enqueue({
         aggregateType: "ORDER",
         aggregateId: result.orderId,
         eventType: "ORDER_SUBMITTED",
         topic: `depth:${pairId}`,
         payload: { pairId, orderId: result.orderId, status: result.status, fillsCount: result.fills?.length || 0 }
       });
-      dbMgr.saveToFile();
       res.json({ success: true, result });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10632,7 +11416,6 @@ function createInternalRouter(deps) {
     try {
       const { pairId, orderId, userId } = req.body || {};
       const cancelled = await engineManager.cancelOrder(pairId, orderId, userId);
-      dbMgr.saveToFile();
       res.json({ success: true, cancelled });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10648,27 +11431,31 @@ function createInternalRouter(deps) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/engine/tickers", (_req, res) => {
-    res.json({ success: true, tickers: engineManager.getAllTickers() });
+  router.get("/engine/tickers", async (_req, res) => {
+    try {
+      res.json({ success: true, tickers: await engineManager.getAllTickers() });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
   });
-  router.get("/engine/ticker/:pair", (req, res) => {
+  router.get("/engine/ticker/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
-      res.json({ success: true, ticker: engineManager.getTicker(pairId) });
+      res.json({ success: true, ticker: await engineManager.getTicker(pairId) });
     } catch (err) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/engine/trades/:pair", (req, res) => {
+  router.get("/engine/trades/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const limit = Number(req.query.limit || 50);
-      res.json({ success: true, trades: engineManager.getRecentTrades(pairId, limit) });
+      res.json({ success: true, trades: await engineManager.getRecentTrades(pairId, limit) });
     } catch (err) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/engine/klines/:pair", (req, res) => {
+  router.get("/engine/klines/:pair", async (req, res) => {
     try {
       const pairId = decodeURIComponent(req.params.pair);
       const interval = String(req.query.interval || "1m");
@@ -10676,27 +11463,27 @@ function createInternalRouter(deps) {
         return res.status(400).json({ success: false, error: `Invalid interval ${interval}` });
       }
       const limit = Number(req.query.limit || 300);
-      const result = engineManager.getFormattedCandles(pairId, interval, { limit });
+      const result = await engineManager.getFormattedCandles(pairId, interval, { limit });
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(404).json({ success: false, error: err.message });
     }
   });
-  router.get("/engine/balances/:userId", (req, res) => {
+  router.get("/engine/balances/:userId", async (req, res) => {
     try {
-      const balances = ledgerService.getAllBalances(req.params.userId);
+      const balances = await ledgerService.getAllBalances(req.params.userId);
       res.json({ success: true, balances });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/enqueue", (req, res) => {
+  router.post("/jobs/enqueue", async (req, res) => {
     try {
       const { botId, botType, userId, environment, idempotencyKey, payload, priority, maxRetries, runAtMs } = req.body || {};
       if (!botId || !botType || !userId || !idempotencyKey) {
         return res.status(400).json({ success: false, error: "Missing required job fields" });
       }
-      const out = jobQueue.enqueueJob({
+      const out = await jobQueue.enqueueJob({
         botId,
         botType,
         userId,
@@ -10721,130 +11508,162 @@ function createInternalRouter(deps) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/claim", (req, res) => {
+  router.post("/jobs/claim", async (req, res) => {
     try {
       const { workerId, limit, leaseMs, botTypes } = req.body || {};
       if (!workerId) return res.status(400).json({ success: false, error: "workerId is required" });
-      const jobs = jobQueue.claimNextJobs(workerId, Number(limit || 1), leaseMs, botTypes);
+      const jobs = await jobQueue.claimNextJobs(workerId, Number(limit || 1), leaseMs, botTypes);
       res.json({ success: true, jobs });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/:id/running", (req, res) => {
+  router.post("/jobs/:id/running", async (req, res) => {
     try {
       const { workerId, leaseMs } = req.body || {};
-      const ok = jobQueue.markRunning(req.params.id, workerId, leaseMs);
+      const ok = await jobQueue.markRunning(req.params.id, workerId, leaseMs);
       res.json({ success: true, ok });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/:id/extend", (req, res) => {
+  router.post("/jobs/:id/extend", async (req, res) => {
     try {
       const { workerId, extendMs } = req.body || {};
-      const ok = jobQueue.extendLease(req.params.id, workerId, extendMs);
+      const ok = await jobQueue.extendLease(req.params.id, workerId, extendMs);
       res.json({ success: true, ok });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/:id/complete", (req, res) => {
+  router.post("/jobs/:id/complete", async (req, res) => {
     try {
       const { workerId } = req.body || {};
-      const job = jobQueue.completeJob(req.params.id, workerId);
+      const job = await jobQueue.completeJob(req.params.id, workerId);
       res.json({ success: true, job });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/:id/fail", (req, res) => {
+  router.post("/jobs/:id/fail", async (req, res) => {
     try {
       const { workerId, reason, retryDelayMs } = req.body || {};
-      const job = jobQueue.failJob(req.params.id, workerId, reason || "Worker execution error", retryDelayMs);
+      const job = await jobQueue.failJob(req.params.id, workerId, reason || "Worker execution error", retryDelayMs);
       res.json({ success: true, job });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/release-worker", (req, res) => {
+  router.post("/jobs/release-worker", async (req, res) => {
     try {
       const { workerId } = req.body || {};
-      const released = jobQueue.releaseWorkerJobs(workerId);
+      const released = await jobQueue.releaseWorkerJobs(workerId);
       res.json({ success: true, released });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/jobs/reclaim-stale", (_req, res) => {
+  router.post("/jobs/reclaim-stale", async (_req, res) => {
     try {
-      const result = jobQueue.reclaimStaleJobs();
+      const result = await jobQueue.reclaimStaleJobs();
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-  router.get("/jobs/stats", (_req, res) => {
-    res.json({ success: true, stats: jobQueue.getQueueStats() });
-  });
-  router.get("/jobs/dead-letter", (req, res) => {
-    const limit = Number(req.query.limit || 100);
-    res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
-  });
-  router.post("/jobs/:id/requeue", (req, res) => {
-    const job = jobQueue.requeueDeadLetterJob(req.params.id);
-    if (!job) {
-      return res.status(404).json({ success: false, error: "Dead-letter job not found" });
-    }
-    res.json({ success: true, job });
-  });
-  router.post("/workers/heartbeat", (req, res) => {
+  router.get("/jobs/stats", async (_req, res) => {
     try {
-      heartbeatService.upsertHeartbeat(req.body);
+      res.json({ success: true, stats: await jobQueue.getQueueStats() });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/jobs/dead-letter", async (req, res) => {
+    try {
+      const limit = Number(req.query.limit || 100);
+      res.json({ success: true, jobs: await jobQueue.listDeadLetterJobs(limit) });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/:id/requeue", async (req, res) => {
+    try {
+      const job = await jobQueue.requeueDeadLetterJob(req.params.id);
+      if (!job) {
+        return res.status(404).json({ success: false, error: "Dead-letter job not found" });
+      }
+      res.json({ success: true, job });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/workers/heartbeat", async (req, res) => {
+    try {
+      await heartbeatService.upsertHeartbeat(req.body);
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/workers/stopped", (req, res) => {
+  router.post("/workers/stopped", async (req, res) => {
     try {
       const { workerId } = req.body || {};
-      if (workerId) heartbeatService.markStopped(workerId);
+      if (workerId) await heartbeatService.markStopped(workerId);
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/workers/status", (_req, res) => {
-    res.json({
-      success: true,
-      heartbeats: heartbeatService.listHeartbeats(),
-      queueStats: jobQueue.getQueueStats(),
-      outboxStats: outboxService.getStats()
-    });
-  });
-  router.get("/bot-ops/running", (_req, res) => {
-    const mmBots = dbMgr.query("SELECT * FROM mm_bots");
-    const volumeBots = dbMgr.query(
-      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0"
-    );
-    res.json({ success: true, mmBots, volumeBots });
-  });
-  router.get("/bot-ops/mm-bots/:id/context", (req, res) => {
+  router.get("/workers/status", async (_req, res) => {
     try {
-      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      const [heartbeats, queueStats, outboxStats] = await Promise.all([
+        heartbeatService.listHeartbeats(),
+        jobQueue.getQueueStats(),
+        outboxService.getStats()
+      ]);
+      res.json({
+        success: true,
+        heartbeats,
+        queueStats,
+        outboxStats
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/bot-ops/running", async (_req, res) => {
+    try {
+      const [mmBots, volumeBots] = await Promise.all([
+        dbMgr.query("SELECT * FROM mm_bots", [], "worker"),
+        dbMgr.query(
+          "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0",
+          [],
+          "worker"
+        )
+      ]);
+      res.json({ success: true, mmBots, volumeBots });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/bot-ops/mm-bots/:id/context", async (req, res) => {
+    try {
+      const bot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id], "worker");
       if (!bot) return res.status(404).json({ success: false, error: "MM bot not found" });
       const targetSymbol = String(bot.target_market_symbol || bot.target_pair || "");
       const normalized = targetSymbol.replace("_", "/");
-      const pairRow = dbMgr.queryOne(
-        'SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
-        [targetSymbol, normalized, targetSymbol]
+      const pairRow = await dbMgr.queryOne(
+        "SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, '/', '_') = ?",
+        [targetSymbol, normalized, targetSymbol],
+        "worker"
       );
       let baseBalance = null;
       let quoteBalance = null;
       if (pairRow) {
-        baseBalance = ledgerService.getBalance(bot.account_id, pairRow.base_asset);
-        quoteBalance = ledgerService.getBalance(bot.account_id, pairRow.quote_asset);
+        [baseBalance, quoteBalance] = await Promise.all([
+          ledgerService.getBalance(bot.account_id, pairRow.base_asset),
+          ledgerService.getBalance(bot.account_id, pairRow.quote_asset)
+        ]);
       }
       res.json({ success: true, bot, pairRow, baseBalance, quoteBalance });
     } catch (err) {
@@ -10854,7 +11673,7 @@ function createInternalRouter(deps) {
   router.post("/bot-ops/mm-bots/:id/commit", async (req, res) => {
     try {
       const botId = req.params.id;
-      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId]);
+      const bot = await dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId], "worker");
       if (!bot) return res.status(404).json({ success: false, error: "MM bot not found" });
       const {
         pairId,
@@ -10869,7 +11688,7 @@ function createInternalRouter(deps) {
       } = req.body || {};
       const now = Date.now();
       if (antiStackingActive) {
-        const existingOrders = dbMgr.query(
+        const existingOrders = await dbMgr.query(
           "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
           [accountId || bot.account_id, pairId]
         );
@@ -10881,9 +11700,10 @@ function createInternalRouter(deps) {
         }
       }
       if (dryRun) {
-        dbMgr.execute(
+        await dbMgr.execute(
           "UPDATE mm_bots SET last_repriced_at = ?, error_message = ?, updated_at = ? WHERE id = ?",
-          [now, warning, now, botId]
+          [now, warning, now, botId],
+          "worker"
         );
         return res.json({ success: true, placedCount: 0, dryRun: true });
       }
@@ -10925,11 +11745,12 @@ function createInternalRouter(deps) {
           lastError = err?.message || "Ask order failed";
         }
       }
-      const activeRow = dbMgr.queryOne(
+      const activeRow = await dbMgr.queryOne(
         "SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
-        [accountId || bot.account_id, pairId]
+        [accountId || bot.account_id, pairId],
+        "worker"
       );
-      dbMgr.execute(
+      await dbMgr.execute(
         `UPDATE mm_bots
          SET active_open_orders_count = ?,
              total_bid_exposure = ?,
@@ -10941,7 +11762,7 @@ function createInternalRouter(deps) {
              updated_at = ?
          WHERE id = ?`,
         [
-          activeRow ? activeRow.cnt : placedCount,
+          activeRow ? Number(activeRow.cnt) : placedCount,
           Math.round(totalBidPlacedValue),
           Math.round(totalAskPlacedValue),
           Number(remainingBaseBalance),
@@ -10950,21 +11771,26 @@ function createInternalRouter(deps) {
           lastError,
           now,
           botId
-        ]
+        ],
+        "worker"
       );
-      dbMgr.saveToFile();
       res.json({ success: true, placedCount, lastError });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/bot-ops/mm-bots/:id/error", (req, res) => {
-    const { errorMessage } = req.body || {};
-    dbMgr.execute(
-      "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
-      [errorMessage || null, Date.now(), req.params.id]
-    );
-    res.json({ success: true });
+  router.post("/bot-ops/mm-bots/:id/error", async (req, res) => {
+    try {
+      const { errorMessage } = req.body || {};
+      await dbMgr.execute(
+        "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
+        [errorMessage || null, Date.now(), req.params.id],
+        "worker"
+      );
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
   router.post("/bot-ops/mm-bots/:id/cancel-orders", async (req, res) => {
     try {
@@ -10976,11 +11802,11 @@ function createInternalRouter(deps) {
         deps.marketDataProvider || new SnapshotMarketDataProvider()
       );
       const cancelled = await worker.cancelOrdersForBot(req.params.id, accountId, pairId);
-      dbMgr.execute(
+      await dbMgr.execute(
         "UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?",
-        [Date.now(), req.params.id]
+        [Date.now(), req.params.id],
+        "worker"
       );
-      dbMgr.saveToFile();
       res.json({ success: true, cancelled });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -10992,7 +11818,6 @@ function createInternalRouter(deps) {
       const snapshot = new SnapshotMarketDataProvider(prices, fxRate);
       const worker = new MMBotWorker(dbMgr, ledgerService, engineManager, snapshot);
       await worker.executeSingleBot(req.params.id);
-      dbMgr.saveToFile();
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -11004,46 +11829,47 @@ function createInternalRouter(deps) {
       const snapshot = new SnapshotMarketDataProvider(prices, fxRate);
       const svc = new VolumeExecutionV2Service(dbMgr, ledgerService, engineManager, snapshot);
       const bot = await svc.executeBotCycle(req.params.id);
-      outboxService.enqueue({
+      await outboxService.enqueue({
         aggregateType: "VOLUME_BOT",
         aggregateId: bot.id,
         eventType: "VOLUME_BOT_CYCLE_EXECUTED",
         topic: `vbot:${bot.id}`,
         payload: { botId: bot.id, status: bot.status, executedQtyAtomic: bot.metrics.executedQtyAtomic }
       });
-      dbMgr.saveToFile();
       res.json({ success: true, bot });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.post("/maintenance/run-cycle", (_req, res) => {
+  router.post("/maintenance/run-cycle", async (_req, res) => {
     try {
       const now = Date.now();
-      const reclaimed = jobQueue.reclaimStaleJobs(now);
-      const scheduleTransitions = listingService.reconcileSchedules(now);
-      const prunedJobs = jobQueue.pruneCompletedJobs(24 * 60 * 60 * 1e3, now);
-      const prunedOutbox = outboxService.prunePublished(6 * 60 * 60 * 1e3, now);
-      const prunedHeartbeats = heartbeatService.pruneStoppedHeartbeats(60 * 60 * 1e3, now);
+      const reclaimed = await jobQueue.reclaimStaleJobs(now);
+      const scheduleTransitions = await listingService.reconcileSchedules(now);
+      const prunedJobs = await jobQueue.pruneCompletedJobs(24 * 60 * 60 * 1e3, now);
+      const prunedOutbox = await outboxService.prunePublished(6 * 60 * 60 * 1e3, now);
+      const prunedHeartbeats = await heartbeatService.pruneStoppedHeartbeats(60 * 60 * 1e3, now);
       const expiredSessionCutoff = now - 24 * 60 * 60 * 1e3;
-      const expiredSessions = dbMgr.queryOne(
+      const expiredSessions = await dbMgr.queryOne(
         "SELECT COUNT(*) as cnt FROM user_sessions WHERE expires_at < ? AND is_revoked = 1",
-        [expiredSessionCutoff]
+        [expiredSessionCutoff],
+        "worker"
       );
-      if ((expiredSessions?.cnt || 0) > 0) {
-        dbMgr.execute("DELETE FROM user_sessions WHERE expires_at < ? AND is_revoked = 1", [expiredSessionCutoff]);
+      const cleanedCount = Number(expiredSessions?.cnt || 0);
+      if (cleanedCount > 0) {
+        await dbMgr.execute("DELETE FROM user_sessions WHERE expires_at < ? AND is_revoked = 1", [expiredSessionCutoff], "worker");
       }
-      const imbalanceCheck = dbMgr.queryOne(
+      const imbalanceCheck = await dbMgr.queryOne(
         `SELECT COUNT(*) as mismatch_count FROM (
-           SELECT transaction_id,
-                  SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END) as debits,
-                  SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END) as credits
+           SELECT transaction_id
            FROM ledger_entries
            GROUP BY transaction_id
-           HAVING debits != credits
-         )`
+           HAVING SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END)
+               != SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END)
+         ) AS imbalanced_txs`,
+        [],
+        "worker"
       );
-      dbMgr.saveToFile();
       res.json({
         success: true,
         timestamp: now,
@@ -11052,8 +11878,8 @@ function createInternalRouter(deps) {
         prunedJobs,
         prunedOutbox,
         prunedHeartbeats,
-        cleanedSessions: expiredSessions?.cnt || 0,
-        ledgerImbalanceCount: imbalanceCheck?.mismatch_count || 0
+        cleanedSessions: cleanedCount,
+        ledgerImbalanceCount: Number(imbalanceCheck?.mismatch_count || 0)
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -11085,8 +11911,8 @@ var InternalHttpClient = class {
   getBaseUrl() {
     return this.baseUrl;
   }
-  async request(method, path3, body) {
-    const cleanPath = path3.startsWith("/") ? path3 : `/${path3}`;
+  async request(method, path5, body) {
+    const cleanPath = path5.startsWith("/") ? path5 : `/${path5}`;
     const url = `${this.baseUrl}${cleanPath}`;
     const headers = {
       ...buildInternalAuthHeaders(this.callerRole, method, cleanPath, body)
@@ -11401,46 +12227,47 @@ var TradingEngineRpcClient = class {
 };
 
 // src/server/processes/seedDefaults.ts
-function seedDefaultAccounts(dbManager2, authService, ledgerService) {
-  const existingAdmin = dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["admin@silentsmile.io"]);
+async function seedDefaultAccounts(dbManager2, authService, ledgerService) {
+  const existingAdmin = await dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["admin@silentsmile.io"]);
   if (!existingAdmin) {
     try {
-      const admin = authService.register("admin@silentsmile.io", "AdminPass123!", "admin");
-      ledgerService.deposit(admin.id, "IDR", 5e10, "seed_admin_idr", "Initial Capital");
-      ledgerService.deposit(admin.id, "BTC", 5e9, "seed_admin_btc", "Initial Capital");
-      ledgerService.deposit(admin.id, "ETH", 5e8, "seed_admin_eth", "Initial Capital");
-      ledgerService.deposit(admin.id, "SOL", 5e7, "seed_admin_sol", "Initial Capital");
-      ledgerService.deposit(admin.id, "DNA", 5e7, "seed_admin_dna", "Initial Capital");
-      ledgerService.deposit(admin.id, "USDT", 5e7, "seed_admin_usdt", "Initial Capital");
+      const admin = await authService.register("admin@silentsmile.io", "AdminPass123!", "admin");
+      await ledgerService.deposit(admin.id, "IDR", 5e10, "seed_admin_idr", "Initial Capital");
+      await ledgerService.deposit(admin.id, "BTC", 5e9, "seed_admin_btc", "Initial Capital");
+      await ledgerService.deposit(admin.id, "ETH", 5e8, "seed_admin_eth", "Initial Capital");
+      await ledgerService.deposit(admin.id, "SOL", 5e7, "seed_admin_sol", "Initial Capital");
+      await ledgerService.deposit(admin.id, "DNA", 5e7, "seed_admin_dna", "Initial Capital");
+      await ledgerService.deposit(admin.id, "USDT", 5e7, "seed_admin_usdt", "Initial Capital");
     } catch {
     }
   }
-  const existingMm = dbManager2.queryOne("SELECT id FROM users WHERE id = ?", ["usr_mm_01"]);
+  const existingMm = await dbManager2.queryOne("SELECT id FROM users WHERE id = ?", ["usr_mm_01"]);
   if (!existingMm) {
     try {
       const now = Date.now();
-      dbManager2.execute(
-        `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
-         VALUES ('usr_mm_01', 'mm@silentsmile.io', 'seeded_mm_hash', 'market_maker', 'active', 2, ?, ?)`,
+      await dbManager2.execute(
+        `INSERT INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
+         VALUES ('usr_mm_01', 'mm@silentsmile.io', 'seeded_mm_hash', 'market_maker', 'active', 2, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
         [now, now]
       );
-      ledgerService.deposit("usr_mm_01", "IDR", 5e10, "seed_mm_idr_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "BTC", 25e8, "seed_mm_btc_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "ETH", 25e7, "seed_mm_eth_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "SOL", 5e7, "seed_mm_sol_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "DNA", 5e7, "seed_mm_dna_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "USDT", 5e7, "seed_mm_usdt_01", "MM Initial Liquidity");
-      ledgerService.deposit("usr_mm_01", "MOCK", 5e7, "seed_mm_mock_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "IDR", 5e10, "seed_mm_idr_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "BTC", 25e8, "seed_mm_btc_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "ETH", 25e7, "seed_mm_eth_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "SOL", 5e7, "seed_mm_sol_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "DNA", 5e7, "seed_mm_dna_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "USDT", 5e7, "seed_mm_usdt_01", "MM Initial Liquidity");
+      await ledgerService.deposit("usr_mm_01", "MOCK", 5e7, "seed_mm_mock_01", "MM Initial Liquidity");
     } catch {
     }
   }
-  const existingTrader = dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["trader@silentsmile.io"]);
+  const existingTrader = await dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["trader@silentsmile.io"]);
   if (!existingTrader) {
     try {
-      const trader = authService.register("trader@silentsmile.io", "TraderPass123!", "trader");
-      ledgerService.deposit(trader.id, "IDR", 25e7, "seed_trader_idr", "Welcome Bonus Demo Deposit");
-      ledgerService.deposit(trader.id, "BTC", 25e6, "seed_trader_btc", "Welcome Bonus Demo Deposit");
-      ledgerService.deposit(trader.id, "ETH", 1e7, "seed_trader_eth", "Welcome Bonus Demo Deposit");
+      const trader = await authService.register("trader@silentsmile.io", "TraderPass123!", "trader");
+      await ledgerService.deposit(trader.id, "IDR", 25e7, "seed_trader_idr", "Welcome Bonus Demo Deposit");
+      await ledgerService.deposit(trader.id, "BTC", 25e6, "seed_trader_btc", "Welcome Bonus Demo Deposit");
+      await ledgerService.deposit(trader.id, "ETH", 1e7, "seed_trader_eth", "Welcome Bonus Demo Deposit");
     } catch {
     }
   }
@@ -11555,7 +12382,7 @@ function attachEngineStreamRelay(tradingEngineUrl, broadcastWsTopic) {
 }
 function spawnIsolatedChildWorker(role, extraEnv) {
   return new Promise((resolve) => {
-    const serverEntry = fs2.existsSync(path2.resolve(process.cwd(), "server-dist.mjs")) && process.env.npm_lifecycle_event !== "dev" ? path2.resolve(process.cwd(), "server-dist.mjs") : path2.resolve(process.cwd(), "server.ts");
+    const serverEntry = fs3.existsSync(path4.resolve(process.cwd(), "server-dist.mjs")) && process.env.npm_lifecycle_event !== "dev" ? path4.resolve(process.cwd(), "server-dist.mjs") : path4.resolve(process.cwd(), "server.ts");
     const child = fork(serverEntry, [], {
       env: {
         ...process.env,
@@ -11591,20 +12418,20 @@ async function mountFrontendMiddleware(app, server, enableViteHmr) {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path2.resolve(process.cwd(), "dist");
+    const distPath = path4.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (req, res, next) => {
       if (req.path.startsWith("/api") || req.path.startsWith("/internal")) {
         next();
         return;
       }
-      res.sendFile(path2.join(distPath, "index.html"));
+      res.sendFile(path4.join(distPath, "index.html"));
     });
   }
 }
 async function startExchangeApi() {
   const startedAt = Date.now();
-  const workerId = process.env.WORKER_ID || `api_${process.pid}_${crypto13.randomBytes(3).toString("hex")}`;
+  const workerId = process.env.WORKER_ID || `api_${process.pid}_${crypto14.randomBytes(3).toString("hex")}`;
   const PORT = Number(process.env.PORT) || 3e3;
   const externalTradingEngineUrl = parseValidHttpUrl(process.env.TRADING_ENGINE_URL);
   const externalMarketDataUrl = parseValidHttpUrl(process.env.MARKET_DATA_WORKER_URL);
@@ -11766,7 +12593,7 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
   const metricsCollector = new MetricsCollector(dbManager, "exchange-api");
   const engineManager = EngineManager.getInstance(dbManager, ledgerService);
   await engineManager.initialize();
-  seedDefaultAccounts(dbManager, authService, ledgerService);
+  await seedDefaultAccounts(dbManager, authService, ledgerService);
   const jobQueue = new BotJobQueueService(dbManager);
   const heartbeatService = new WorkerHeartbeatService(dbManager);
   const outboxService = new OutboxService(dbManager);
@@ -11848,10 +12675,10 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
     res.status(404).json({ success: false, error: "API endpoint not found" });
   });
   await mountFrontendMiddleware(app, server, enableViteHmr);
-  const pushApiHeartbeat = () => {
+  const pushApiHeartbeat = async () => {
     try {
       const t = metricsCollector.getTelemetrySnapshot();
-      heartbeatService.upsertHeartbeat({
+      await heartbeatService.upsertHeartbeat({
         workerId,
         serviceRole: "exchange-api",
         status: "HEALTHY",
@@ -11867,8 +12694,8 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
     } catch {
     }
   };
-  pushApiHeartbeat();
-  const hbTimer = setInterval(pushApiHeartbeat, 5e3);
+  await pushApiHeartbeat();
+  const hbTimer = setInterval(() => void pushApiHeartbeat(), 5e3);
   await new Promise((resolve) => {
     server.listen(PORT, "0.0.0.0", () => resolve());
   });
@@ -11904,29 +12731,30 @@ api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
       }
     }
   };
+  const gracefulShutdown = async () => {
+    cleanupChildren();
+    await heartbeatService.markStopped(workerId).catch(() => {
+    });
+    await new Promise((resolve) => server.close(() => resolve()));
+    await dbManager.close().catch(() => {
+    });
+    process.exit(0);
+  };
   process.on("exit", cleanupChildren);
-  process.on("SIGTERM", () => {
-    cleanupChildren();
-    heartbeatService.markStopped(workerId);
-    server.close(() => process.exit(0));
-  });
-  process.on("SIGINT", () => {
-    cleanupChildren();
-    heartbeatService.markStopped(workerId);
-    server.close(() => process.exit(0));
-  });
+  process.on("SIGTERM", () => void gracefulShutdown());
+  process.on("SIGINT", () => void gracefulShutdown());
 }
 
 // src/server/processes/tradingEngine.ts
 import "dotenv/config";
 import express2 from "express";
 import http2 from "node:http";
-import crypto14 from "node:crypto";
+import crypto15 from "node:crypto";
 import cookieParser2 from "cookie-parser";
 import { WebSocketServer as WebSocketServer2, WebSocket as WebSocket4 } from "ws";
 async function startTradingEngine(options) {
   const startedAt = Date.now();
-  const workerId = process.env.WORKER_ID || `engine_${process.pid}_${crypto14.randomBytes(3).toString("hex")}`;
+  const workerId = process.env.WORKER_ID || `engine_${process.pid}_${crypto15.randomBytes(3).toString("hex")}`;
   const PORT = options?.port ?? Number(process.env.TRADING_ENGINE_PORT ?? process.env.PORT ?? 3001);
   const marketDataUrl = parseValidHttpUrl(process.env.MARKET_DATA_WORKER_URL);
   const app = express2();
@@ -11945,7 +12773,7 @@ async function startTradingEngine(options) {
   const metricsCollector = new MetricsCollector(dbManager, "trading-engine");
   const engineManager = EngineManager.getInstance(dbManager, ledgerService);
   await engineManager.initialize();
-  seedDefaultAccounts(dbManager, authService, ledgerService);
+  await seedDefaultAccounts(dbManager, authService, ledgerService);
   const jobQueue = new BotJobQueueService(dbManager);
   const heartbeatService = new WorkerHeartbeatService(dbManager);
   const outboxService = new OutboxService(dbManager);
@@ -11997,10 +12825,16 @@ async function startTradingEngine(options) {
       }
     }
   });
-  app.get("/health", (_req, res) => res.json(metricsCollector.getHealth()));
-  app.get("/metrics", (_req, res) => {
+  app.get("/health", async (_req, res) => {
+    try {
+      res.json(await metricsCollector.getHealth());
+    } catch (err) {
+      res.status(500).json({ status: "DOWN", error: err.message });
+    }
+  });
+  app.get("/metrics", async (_req, res) => {
     res.setHeader("Content-Type", "text/plain; version=0.0.4");
-    res.send(metricsCollector.getPrometheusMetrics());
+    res.send(await metricsCollector.getPrometheusMetrics());
   });
   app.use(
     "/internal",
@@ -12034,10 +12868,10 @@ async function startTradingEngine(options) {
       }
     )
   );
-  const pushHeartbeat = (status = "HEALTHY") => {
+  const pushHeartbeat = async (status = "HEALTHY") => {
     try {
       const t = metricsCollector.getTelemetrySnapshot();
-      heartbeatService.upsertHeartbeat({
+      await heartbeatService.upsertHeartbeat({
         workerId,
         serviceRole: "trading-engine",
         status,
@@ -12053,8 +12887,8 @@ async function startTradingEngine(options) {
     } catch {
     }
   };
-  pushHeartbeat("HEALTHY");
-  const heartbeatTimer = setInterval(() => pushHeartbeat("HEALTHY"), 5e3);
+  await pushHeartbeat("HEALTHY");
+  const heartbeatTimer = setInterval(() => void pushHeartbeat("HEALTHY"), 5e3);
   await new Promise((resolve) => {
     server.listen(PORT, "0.0.0.0", () => resolve());
   });
@@ -12063,7 +12897,8 @@ async function startTradingEngine(options) {
   console.log(`[TradingEngine] Authoritative engine running on http://0.0.0.0:${actualPort}`);
   const stop = async () => {
     clearInterval(heartbeatTimer);
-    heartbeatService.markStopped(workerId);
+    await heartbeatService.markStopped(workerId).catch(() => {
+    });
     marketBridge?.stop();
     for (const ws of internalClients) {
       try {
@@ -12072,8 +12907,9 @@ async function startTradingEngine(options) {
       }
     }
     internalClients.clear();
-    dbManager.saveToFile();
     await new Promise((resolve) => server.close(() => resolve()));
+    await dbManager.close().catch(() => {
+    });
   };
   return { port: actualPort, stop };
 }
@@ -12098,7 +12934,7 @@ if (isDirectMain) {
 import "dotenv/config";
 import express3 from "express";
 import http3 from "node:http";
-import crypto15 from "node:crypto";
+import crypto16 from "node:crypto";
 function parseJsonSafe(val) {
   if (!val) return {};
   if (typeof val === "object") return val;
@@ -12110,7 +12946,7 @@ function parseJsonSafe(val) {
 }
 async function startBotWorker(options) {
   const startedAt = Date.now();
-  const workerId = process.env.WORKER_ID || `botw_${process.pid}_${crypto15.randomBytes(3).toString("hex")}`;
+  const workerId = process.env.WORKER_ID || `botw_${process.pid}_${crypto16.randomBytes(3).toString("hex")}`;
   const requestedPort = options?.port ?? Number(process.env.BOT_WORKER_PORT ?? process.env.PORT ?? 3003);
   const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL) || "http://127.0.0.1:3000";
   const marketDataUrl = parseValidHttpUrl(options?.marketDataWorkerUrl || process.env.MARKET_DATA_WORKER_URL) || "http://127.0.0.1:3002";
@@ -12428,11 +13264,11 @@ if (isDirectMain2) {
 import "dotenv/config";
 import express4 from "express";
 import http4 from "node:http";
-import crypto16 from "node:crypto";
+import crypto17 from "node:crypto";
 import { WebSocketServer as WebSocketServer3, WebSocket as WebSocket5 } from "ws";
 async function startMarketDataWorker(options) {
   const startedAt = Date.now();
-  const workerId = process.env.WORKER_ID || `mdw_${process.pid}_${crypto16.randomBytes(3).toString("hex")}`;
+  const workerId = process.env.WORKER_ID || `mdw_${process.pid}_${crypto17.randomBytes(3).toString("hex")}`;
   const requestedPort = options?.port ?? Number(process.env.MARKET_DATA_PORT ?? process.env.PORT ?? 3002);
   const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL);
   const monitor = new EventLoopMonitor(20);
@@ -12624,10 +13460,10 @@ if (isDirectMain3) {
 import "dotenv/config";
 import express5 from "express";
 import http5 from "node:http";
-import crypto17 from "node:crypto";
+import crypto18 from "node:crypto";
 async function startMaintenanceWorker(options) {
   const startedAt = Date.now();
-  const workerId = process.env.WORKER_ID || `maint_${process.pid}_${crypto17.randomBytes(3).toString("hex")}`;
+  const workerId = process.env.WORKER_ID || `maint_${process.pid}_${crypto18.randomBytes(3).toString("hex")}`;
   const requestedPort = options?.port ?? Number(process.env.MAINTENANCE_PORT ?? process.env.PORT ?? 3004);
   const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL) || "http://127.0.0.1:3000";
   const intervalMs = Math.max(1e3, options?.intervalMs ?? Number(process.env.MAINTENANCE_INTERVAL_MS || 5e3));

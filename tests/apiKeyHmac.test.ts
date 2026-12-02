@@ -15,9 +15,9 @@ describe('Public API & API Key HMAC Authentication', () => {
     apiService = new ApiKeyService(dbMgr);
   });
 
-  it('generates API key pair and strips prohibited withdrawal permission', () => {
+  it('generates API key pair and strips prohibited withdrawal permission', async () => {
     // Attempting to request withdraw permission must be stripped by security policy
-    const key = apiService.createApiKey('usr_test', ['read', 'trade', 'withdraw']);
+    const key = await apiService.createApiKey('usr_test', ['read', 'trade', 'withdraw']);
     expect(key.keyId).toMatch(/^smi_/);
     expect(key.secret).toHaveLength(64);
     expect(key.permissions).toContain('read');
@@ -25,8 +25,8 @@ describe('Public API & API Key HMAC Authentication', () => {
     expect(key.permissions).not.toContain('withdraw');
   });
 
-  it('validates authentic HMAC-SHA256 signature', () => {
-    const key = apiService.createApiKey('usr_alice', ['read', 'trade']);
+  it('validates authentic HMAC-SHA256 signature', async () => {
+    const key = await apiService.createApiKey('usr_alice', ['read', 'trade']);
     const timestamp = Date.now();
     const method = 'GET';
     const path = '/api/v1/orders';
@@ -37,7 +37,7 @@ describe('Public API & API Key HMAC Authentication', () => {
     const payload = `${timestamp}${method}${path}${body}`;
     const signature = crypto.createHmac('sha256', secretHash).update(payload).digest('hex');
 
-    const result = apiService.verifySignature({
+    const result = await apiService.verifySignature({
       keyId: key.keyId,
       timestamp,
       signature,
@@ -52,11 +52,11 @@ describe('Public API & API Key HMAC Authentication', () => {
     expect(result.userId).toBe('usr_alice');
   });
 
-  it('rejects expired timestamps due to clock drift (> 30 seconds)', () => {
-    const key = apiService.createApiKey('usr_bob', ['read']);
+  it('rejects expired timestamps due to clock drift (> 30 seconds)', async () => {
+    const key = await apiService.createApiKey('usr_bob', ['read']);
     const staleTimestamp = Date.now() - 45000; // 45 seconds ago
 
-    const result = apiService.verifySignature({
+    const result = await apiService.verifySignature({
       keyId: key.keyId,
       timestamp: staleTimestamp,
       signature: 'dummy_sig',
@@ -71,12 +71,12 @@ describe('Public API & API Key HMAC Authentication', () => {
     expect(result.error).toMatch(/drift exceeds 30 seconds/i);
   });
 
-  it('enforces IP whitelist and rate limits', () => {
+  it('enforces IP whitelist and rate limits', async () => {
     // Key locked to IP 192.168.1.50 with max 3 requests per minute
-    const key = apiService.createApiKey('usr_ip', ['read'], '192.168.1.50', 3);
+    const key = await apiService.createApiKey('usr_ip', ['read'], '192.168.1.50', 3);
     const secretHash = crypto.createHash('sha256').update(key.secret).digest('hex');
 
-    const sign = (ts: number, ip: string) => {
+    const sign = async (ts: number, ip: string) => {
       const payload = `${ts}GET/api/v1/depth`;
       const sig = crypto.createHmac('sha256', secretHash).update(payload).digest('hex');
       return apiService.verifySignature({
@@ -92,18 +92,18 @@ describe('Public API & API Key HMAC Authentication', () => {
     };
 
     // Unauthorized IP rejected
-    const unauthRes = sign(Date.now(), '203.0.113.10');
+    const unauthRes = await sign(Date.now(), '203.0.113.10');
     expect(unauthRes.valid).toBe(false);
     expect(unauthRes.error).toMatch(/whitelist/i);
 
     // Whitelisted IP passes 3 times
     const now = Date.now();
-    expect(sign(now, '192.168.1.50').valid).toBe(true);
-    expect(sign(now, '192.168.1.50').valid).toBe(true);
-    expect(sign(now, '192.168.1.50').valid).toBe(true);
+    expect((await sign(now, '192.168.1.50')).valid).toBe(true);
+    expect((await sign(now, '192.168.1.50')).valid).toBe(true);
+    expect((await sign(now, '192.168.1.50')).valid).toBe(true);
 
     // 4th request exceeds rate limit
-    const rateLimited = sign(now, '192.168.1.50');
+    const rateLimited = await sign(now, '192.168.1.50');
     expect(rateLimited.valid).toBe(false);
     expect(rateLimited.error).toMatch(/rate limit exceeded/i);
   });

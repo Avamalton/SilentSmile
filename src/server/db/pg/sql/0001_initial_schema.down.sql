@@ -1,0 +1,36 @@
+-- 0001_initial_schema.down.sql
+-- Safe full rollback of base schema (for isolated non-production rollback drills)
+
+DROP TABLE IF EXISTS outbox_events CASCADE;
+DROP TABLE IF EXISTS worker_heartbeats CASCADE;
+DROP TABLE IF EXISTS bot_jobs CASCADE;
+DROP TABLE IF EXISTS volume_bot_config_versions CASCADE;
+DROP TABLE IF EXISTS volume_bot_sim_events CASCADE;
+DROP TABLE IF EXISTS volume_bot_logs CASCADE;
+DROP TABLE IF EXISTS volume_bot_trades CASCADE;
+DROP TABLE IF EXISTS volume_bot_orders CASCADE;
+DROP TABLE IF EXISTS volume_bots CASCADE;
+DROP TABLE IF EXISTS cryptographic_audit_logs CASCADE;
+DROP TABLE IF EXISTS fx_rates CASCADE;
+DROP TABLE IF EXISTS mm_bots CASCADE;
+DROP TABLE IF EXISTS asset_networks CASCADE;
+DROP TABLE IF EXISTS assets CASCADE;
+DROP TABLE IF EXISTS inventory_allocations CASCADE;
+DROP TABLE IF EXISTS listing_events CASCADE;
+DROP TABLE IF EXISTS market_access CASCADE;
+DROP TABLE IF EXISTS listing_schedules CASCADE;
+DROP TABLE IF EXISTS listings CASCADE;
+DROP TABLE IF EXISTS audit_logs CASCADE;
+DROP TABLE IF EXISTS api_keys CASCADE;
+DROP TABLE IF EXISTS withdrawals CASCADE;
+DROP TABLE IF EXISTS crypto_addresses CASCADE;
+DROP TABLE IF EXISTS engine_events CASCADE;
+DROP TABLE IF EXISTS trades CASCADE;
+DROP TABLE IF EXISTS orders CASCADE;
+DROP TABLE IF EXISTS market_pairs CASCADE;
+DROP TABLE IF EXISTS ledger_entries CASCADE;
+DROP TABLE IF EXISTS ledger_transactions CASCADE;
+DROP TABLE IF EXISTS ledger_accounts CASCADE;
+DROP TABLE IF EXISTS kyc_applications CASCADE;
+DROP TABLE IF EXISTS user_sessions CASCADE;
+DROP TABLE IF EXISTS users CASCADE;

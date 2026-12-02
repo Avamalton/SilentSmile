@@ -76,18 +76,29 @@ export class LedgerService {
   /**
    * Retrieves or creates a ledger account record with 0 initial balance
    */
-  public getOrCreateAccount(userId: string, asset: string, accountType: AccountType): LedgerAccountRecord {
+  public async getOrCreateAccount(
+    userId: string,
+    asset: string,
+    accountType: AccountType
+  ): Promise<LedgerAccountRecord> {
     const accountId = this.getAccountId(userId, asset, accountType);
-    let account = this.dbMgr.queryOne<LedgerAccountRecord>('SELECT * FROM ledger_accounts WHERE id = ?', [accountId]);
+    let account = await this.dbMgr.queryOne<LedgerAccountRecord>(
+      'SELECT * FROM ledger_accounts WHERE user_id = ? AND asset = ? AND account_type = ?',
+      [userId, asset, accountType]
+    );
 
     if (!account) {
       const now = Date.now();
-      this.dbMgr.execute(
-        `INSERT OR IGNORE INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
-         VALUES (?, ?, ?, ?, 0, ?)`,
+      await this.dbMgr.execute(
+        `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+         VALUES (?, ?, ?, ?, 0, ?)
+         ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
         [accountId, userId, asset, accountType, now]
       );
-      account = this.dbMgr.queryOne<LedgerAccountRecord>('SELECT * FROM ledger_accounts WHERE id = ?', [accountId]);
+      account = await this.dbMgr.queryOne<LedgerAccountRecord>(
+        'SELECT * FROM ledger_accounts WHERE user_id = ? AND asset = ? AND account_type = ?',
+        [userId, asset, accountType]
+      );
       if (!account) {
         throw new Error(`Failed to initialize account: ${accountId}`);
       }
@@ -99,10 +110,10 @@ export class LedgerService {
   /**
    * Get balance overview for a single user and asset
    */
-  public getBalance(userId: string, asset: string): UserBalanceSummary {
-    const avail = this.getOrCreateAccount(userId, asset, 'AVAILABLE').balance;
-    const lockedOrd = this.getOrCreateAccount(userId, asset, 'LOCKED_ORDER').balance;
-    const lockedWtd = this.getOrCreateAccount(userId, asset, 'LOCKED_WITHDRAW').balance;
+  public async getBalance(userId: string, asset: string): Promise<UserBalanceSummary> {
+    const avail = (await this.getOrCreateAccount(userId, asset, 'AVAILABLE')).balance;
+    const lockedOrd = (await this.getOrCreateAccount(userId, asset, 'LOCKED_ORDER')).balance;
+    const lockedWtd = (await this.getOrCreateAccount(userId, asset, 'LOCKED_WITHDRAW')).balance;
 
     return {
       asset,
@@ -116,21 +127,21 @@ export class LedgerService {
   /**
    * Get all asset balances for a user
    */
-  public getAllBalances(userId: string): Record<string, UserBalanceSummary> {
-    const assets = ['IDR', 'BTC', 'ETH', 'SOL', 'DNA', 'USDT', "MOCK",];
+  public async getAllBalances(userId: string): Promise<Record<string, UserBalanceSummary>> {
+    const assets = ['IDR', 'BTC', 'ETH', 'SOL', 'DNA', 'USDT', 'MOCK'];
     const result: Record<string, UserBalanceSummary> = {};
     for (const a of assets) {
-      result[a] = this.getBalance(userId, a);
+      result[a] = await this.getBalance(userId, a);
     }
     return result;
   }
 
   /**
    * Post a double-entry transaction.
-   * If the idempotencyKey has already been used, returns existing transaction without re-executing.
-   * Ensures that entries are posted atomically and balance updates match balance_before/after.
+   * Uses PostgreSQL ACID transaction with deterministic sorted `SELECT ... FOR UPDATE`
+   * row locking and automatic deadlock retry to guarantee linearizable financial invariants.
    */
-  public postTransaction(
+  public async postTransaction(
     idempotencyKey: string,
     category: string,
     description: string,
@@ -142,13 +153,13 @@ export class LedgerService {
       entryType: 'DEBIT' | 'CREDIT';
       amount: number; // strictly positive integer
     }>
-  ): LedgerTransactionRecord {
+  ): Promise<LedgerTransactionRecord> {
     if (mutations.length < 2) {
       throw new Error('Double-entry transaction requires at least 2 entries');
     }
 
-    // Check for existing transaction (Idempotency)
-    const existing = this.dbMgr.queryOne<LedgerTransactionRecord>(
+    // Fast path idempotency check
+    const existing = await this.dbMgr.queryOne<LedgerTransactionRecord>(
       'SELECT * FROM ledger_transactions WHERE idempotency_key = ?',
       [idempotencyKey]
     );
@@ -172,81 +183,130 @@ export class LedgerService {
 
     for (const [asset, net] of assetNet.entries()) {
       if (net !== 0) {
-        throw new Error(`Unbalanced double-entry ledger transaction for asset ${asset}: net sum is ${net}, expected 0`);
+        throw new Error(
+          `Unbalanced double-entry ledger transaction for asset ${asset}: net sum is ${net}, expected 0`
+        );
       }
     }
 
-    return this.dbMgr.runInTransaction(() => {
-      const txId = `ltx_${crypto.randomBytes(8).toString('hex')}`;
-      const now = Date.now();
-
-      this.dbMgr.execute(
-        `INSERT INTO ledger_transactions (id, idempotency_key, category, description, actor_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [txId, idempotencyKey, category, description, actorId, now]
-      );
-
-      for (const m of mutations) {
-        const account = this.getOrCreateAccount(m.userId, m.asset, m.accountType);
-        const before = account.balance;
-        const delta = m.entryType === 'CREDIT' ? m.amount : -m.amount;
-        const after = before + delta;
-
-        // Disallow negative balances on user accounts (allow system treasury to track net issued)
-        if (after < 0 && !m.userId.startsWith('sys_')) {
-          throw new Error(
-            `Insufficient balance for account ${account.id}. Available: ${before}, required: ${m.amount}`
-          );
+    return this.dbMgr.runInTransaction(
+      async () => {
+        // Re-check idempotency inside transaction boundary
+        const txExisting = await this.dbMgr.queryOne<LedgerTransactionRecord>(
+          'SELECT * FROM ledger_transactions WHERE idempotency_key = ?',
+          [idempotencyKey]
+        );
+        if (txExisting) {
+          return txExisting;
         }
 
-        const entryId = `len_${crypto.randomBytes(8).toString('hex')}`;
-        this.dbMgr.execute(
-          `INSERT INTO ledger_entries (id, transaction_id, account_id, asset, entry_type, amount, balance_before, balance_after, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [entryId, txId, account.id, m.asset, m.entryType, m.amount, before, after, now]
+        const now = Date.now();
+        const txId = `ltx_${crypto.randomBytes(8).toString('hex')}`;
+
+        await this.dbMgr.execute(
+          `INSERT INTO ledger_transactions (id, idempotency_key, category, description, actor_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [txId, idempotencyKey, category, description, actorId, now]
         );
 
-        this.dbMgr.execute('UPDATE ledger_accounts SET balance = ? WHERE id = ?', [after, account.id]);
-      }
+        // Deduplicate & deterministically sort target account IDs before acquiring FOR UPDATE locks
+        // to eliminate AB-BA deadlocks under high concurrency.
+        const uniqueTargets = new Map<
+          string,
+          { accountId: string; userId: string; asset: string; accountType: AccountType }
+        >();
+        for (const m of mutations) {
+          const accountId = this.getAccountId(m.userId, m.asset, m.accountType);
+          if (!uniqueTargets.has(accountId)) {
+            uniqueTargets.set(accountId, {
+              accountId,
+              userId: m.userId,
+              asset: m.asset,
+              accountType: m.accountType,
+            });
+          }
+        }
+        const sortedTargets = Array.from(uniqueTargets.values()).sort((a, b) =>
+          a.accountId.localeCompare(b.accountId)
+        );
 
-      const createdTx = this.dbMgr.queryOne<LedgerTransactionRecord>(
-        'SELECT * FROM ledger_transactions WHERE id = ?',
-        [txId]
-      );
-      if (!createdTx) throw new Error('Transaction creation failed');
-      return createdTx;
-    });
+        const accountBalances = new Map<string, number>();
+        for (const target of sortedTargets) {
+          await this.dbMgr.execute(
+            `INSERT INTO ledger_accounts (id, user_id, asset, account_type, balance, created_at)
+             VALUES (?, ?, ?, ?, 0, ?)
+             ON CONFLICT (user_id, asset, account_type) DO NOTHING`,
+            [target.accountId, target.userId, target.asset, target.accountType, now]
+          );
+          const lockedRow = await this.dbMgr.queryOne<LedgerAccountRecord>(
+            'SELECT * FROM ledger_accounts WHERE id = ? FOR UPDATE',
+            [target.accountId]
+          );
+          if (!lockedRow) {
+            throw new Error(`Failed to lock ledger account: ${target.accountId}`);
+          }
+          accountBalances.set(target.accountId, Number(lockedRow.balance));
+        }
+
+        for (const m of mutations) {
+          const accountId = this.getAccountId(m.userId, m.asset, m.accountType);
+          const before = accountBalances.get(accountId) ?? 0;
+          const delta = m.entryType === 'CREDIT' ? m.amount : -m.amount;
+          const after = before + delta;
+
+          // Disallow negative balances on user accounts (allow system treasury to track net issued)
+          if (after < 0 && !m.userId.startsWith('sys_')) {
+            throw new Error(
+              `Insufficient balance for account ${accountId}. Available: ${before}, required: ${m.amount}`
+            );
+          }
+
+          accountBalances.set(accountId, after);
+
+          const entryId = `len_${crypto.randomBytes(8).toString('hex')}`;
+          await this.dbMgr.execute(
+            `INSERT INTO ledger_entries (id, transaction_id, account_id, asset, entry_type, amount, balance_before, balance_after, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [entryId, txId, accountId, m.asset, m.entryType, m.amount, before, after, now]
+          );
+
+          await this.dbMgr.execute('UPDATE ledger_accounts SET balance = ? WHERE id = ?', [
+            after,
+            accountId,
+          ]);
+        }
+
+        const createdTx = await this.dbMgr.queryOne<LedgerTransactionRecord>(
+          'SELECT * FROM ledger_transactions WHERE id = ?',
+          [txId]
+        );
+        if (!createdTx) throw new Error('Transaction creation failed');
+        return createdTx;
+      },
+      { maxRetries: 3 }
+    );
   }
 
   /**
    * Deposit: external funding into user available balance.
-   * In double-entry:
-   *   sys_treasury: DEBIT (increases treasury obligation/outflow)
-   *   user AVAILABLE: CREDIT (increases user available balance)
    */
-  public deposit(
+  public async deposit(
     userId: string,
     asset: string,
     amount: number,
     idempotencyKey: string,
     description: string = 'Deposit'
-  ): LedgerTransactionRecord {
-    return this.postTransaction(
-      idempotencyKey,
-      'DEPOSIT',
-      description,
-      userId,
-      [
-        { userId: 'sys_treasury', asset, accountType: 'AVAILABLE', entryType: 'DEBIT', amount },
-        { userId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
-      ]
-    );
+  ): Promise<LedgerTransactionRecord> {
+    return this.postTransaction(idempotencyKey, 'DEPOSIT', description, userId, [
+      { userId: 'sys_treasury', asset, accountType: 'AVAILABLE', entryType: 'DEBIT', amount },
+      { userId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
+    ]);
   }
 
   /**
    * Transfer: balanced double-entry movement between two accounts.
    */
-  public transfer(
+  public async transfer(
     fromUserId: string,
     toUserId: string,
     asset: string,
@@ -254,30 +314,23 @@ export class LedgerService {
     idempotencyKey: string,
     category: string = 'TRANSFER',
     description: string = 'Transfer'
-  ): LedgerTransactionRecord {
-    return this.postTransaction(
-      idempotencyKey,
-      category,
-      description,
-      fromUserId,
-      [
-        { userId: fromUserId, asset, accountType: 'AVAILABLE', entryType: 'DEBIT', amount },
-        { userId: toUserId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
-      ]
-    );
+  ): Promise<LedgerTransactionRecord> {
+    return this.postTransaction(idempotencyKey, category, description, fromUserId, [
+      { userId: fromUserId, asset, accountType: 'AVAILABLE', entryType: 'DEBIT', amount },
+      { userId: toUserId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
+    ]);
   }
 
   /**
-   * Lock funds when an order is placed:
-   * Transfers from user's AVAILABLE to user's LOCKED_ORDER
+   * Lock funds when an order is placed: AVAILABLE -> LOCKED_ORDER
    */
-  public lockOrderFunds(
+  public async lockOrderFunds(
     userId: string,
     asset: string,
     amount: number,
     idempotencyKey: string,
     orderId: string
-  ): LedgerTransactionRecord {
+  ): Promise<LedgerTransactionRecord> {
     return this.postTransaction(
       idempotencyKey,
       'ORDER_LOCK',
@@ -291,39 +344,31 @@ export class LedgerService {
   }
 
   /**
-   * Unlock funds when an order is cancelled or partially unfulfilled:
-   * Transfers from user's LOCKED_ORDER to user's AVAILABLE
+   * Unlock funds when an order is cancelled or partially unfulfilled: LOCKED_ORDER -> AVAILABLE
    */
-  public unlockOrderFunds(
+  public async unlockOrderFunds(
     userId: string,
     asset: string,
     amount: number,
     idempotencyKey: string,
     reason: string = 'Order Cancellation'
-  ): LedgerTransactionRecord {
-    return this.postTransaction(
-      idempotencyKey,
-      'ORDER_UNLOCK',
-      reason,
-      userId,
-      [
-        { userId, asset, accountType: 'LOCKED_ORDER', entryType: 'DEBIT', amount },
-        { userId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
-      ]
-    );
+  ): Promise<LedgerTransactionRecord> {
+    return this.postTransaction(idempotencyKey, 'ORDER_UNLOCK', reason, userId, [
+      { userId, asset, accountType: 'LOCKED_ORDER', entryType: 'DEBIT', amount },
+      { userId, asset, accountType: 'AVAILABLE', entryType: 'CREDIT', amount },
+    ]);
   }
 
   /**
-   * Request withdrawal:
-   * Move from user's AVAILABLE to user's LOCKED_WITHDRAW
+   * Request withdrawal: AVAILABLE -> LOCKED_WITHDRAW
    */
-  public lockWithdrawalFunds(
+  public async lockWithdrawalFunds(
     userId: string,
     asset: string,
     amount: number,
     idempotencyKey: string,
     withdrawalId: string
-  ): LedgerTransactionRecord {
+  ): Promise<LedgerTransactionRecord> {
     return this.postTransaction(
       idempotencyKey,
       'WITHDRAW_LOCK',
@@ -337,17 +382,16 @@ export class LedgerService {
   }
 
   /**
-   * Finalize approved withdrawal:
-   * Deducts from LOCKED_WITHDRAW, transfers fee to sys_fee_vault, and credits sys_treasury.
+   * Finalize approved withdrawal: LOCKED_WITHDRAW -> sys_treasury & sys_fee_vault
    */
-  public executeWithdrawal(
+  public async executeWithdrawal(
     userId: string,
     asset: string,
     totalAmount: number,
     feeAmount: number,
     idempotencyKey: string,
     withdrawalId: string
-  ): LedgerTransactionRecord {
+  ): Promise<LedgerTransactionRecord> {
     const netPayout = totalAmount - feeAmount;
     if (netPayout < 0) {
       throw new Error('Fee cannot exceed withdrawal amount');
@@ -384,16 +428,15 @@ export class LedgerService {
   }
 
   /**
-   * Reject / Cancel withdrawal:
-   * Returns funds from LOCKED_WITHDRAW back to AVAILABLE
+   * Reject / Cancel withdrawal: LOCKED_WITHDRAW -> AVAILABLE
    */
-  public rejectWithdrawalFunds(
+  public async rejectWithdrawalFunds(
     userId: string,
     asset: string,
     amount: number,
     idempotencyKey: string,
     withdrawalId: string
-  ): LedgerTransactionRecord {
+  ): Promise<LedgerTransactionRecord> {
     return this.postTransaction(
       idempotencyKey,
       'WITHDRAW_REJECT',
@@ -408,27 +451,8 @@ export class LedgerService {
 
   /**
    * Settle trade execution between Buyer and Seller with Maker/Taker fees.
-   * Multi-legged atomic transaction:
-   *
-   * Quote Asset Movement:
-   *   - Buyer paid `quoteTotal` from LOCKED_ORDER: DEBIT
-   *   - Seller receives `quoteTotal - sellerQuoteFee` into AVAILABLE: CREDIT
-   *   - If buyer pays fee in quote currency (buyerQuoteFee):
-   *       buyer fee CREDIT to sys_fee_vault
-   *   - If seller pays fee in quote currency (sellerQuoteFee):
-   *       seller fee CREDIT to sys_fee_vault
-   *
-   * Base Asset Movement:
-   *   - Seller delivers `amount` from LOCKED_ORDER: DEBIT
-   *   - Buyer receives `amount - buyerBaseFee` into AVAILABLE: CREDIT
-   *   - If buyer fee is taken from base asset: CREDIT to sys_fee_vault
-   *
-   * Standard exchange convention:
-   *   - Buyer receives Base asset, pays Quote asset. Buyer fee is deducted from received Base asset.
-   *   - Seller receives Quote asset, pays Base asset. Seller fee is deducted from received Quote asset.
-   *   Both legs are perfectly balanced with exact integer precision!
    */
-  public settleTrade(params: SettleTradeParams): LedgerTransactionRecord {
+  public async settleTrade(params: SettleTradeParams): Promise<LedgerTransactionRecord> {
     const {
       pairId,
       baseAsset,
@@ -445,17 +469,15 @@ export class LedgerService {
       idempotencyKey,
     } = params;
 
-    // Calculate fees
-    // Buyer receives base asset, so buyer fee is deducted from base asset
-    const { netAmount: buyerBaseReceived, feeAmount: buyerBaseFee } = calculateBpsFee(amount, buyerFeeBps);
-    // Seller receives quote asset, so seller fee is deducted from quote asset
-    const { netAmount: sellerQuoteReceived, feeAmount: sellerQuoteFee } = calculateBpsFee(quoteTotal, sellerFeeBps);
+    const { netAmount: buyerBaseReceived, feeAmount: buyerBaseFee } = calculateBpsFee(
+      amount,
+      buyerFeeBps
+    );
+    const { netAmount: sellerQuoteReceived, feeAmount: sellerQuoteFee } = calculateBpsFee(
+      quoteTotal,
+      sellerFeeBps
+    );
 
-    // Build mutations list
-    // 1. Base Asset Mutations (Net must be 0)
-    // Seller delivers `amount` (DEBIT)
-    // Buyer gets `buyerBaseReceived` (CREDIT)
-    // Vault gets `buyerBaseFee` (CREDIT if > 0)
     const baseMutations: Array<{
       userId: string;
       asset: string;
@@ -476,10 +498,6 @@ export class LedgerService {
       });
     }
 
-    // 2. Quote Asset Mutations (Net must be 0)
-    // Buyer spends `quoteTotal` (DEBIT)
-    // Seller gets `sellerQuoteReceived` (CREDIT)
-    // Vault gets `sellerQuoteFee` (CREDIT if > 0)
     const quoteMutations: Array<{
       userId: string;
       asset: string;
@@ -512,59 +530,65 @@ export class LedgerService {
   }
 
   /**
-   * Complete Ledger Audit & Invariance Check:
-   * Verifies that for every transaction:
-   * 1. Sum of DEBITs == Sum of CREDITs per asset
-   * 2. Every account balance equals sum of its entries
-   * 3. System accounts balance equals the net offset of user balances
+   * Complete Ledger Audit & Invariance Check
    */
-  public verifyLedgerIntegrity(): { isValid: boolean; errors: string[]; transactionCount: number; accountCount: number } {
+  public async verifyLedgerIntegrity(): Promise<{
+    isValid: boolean;
+    errors: string[];
+    transactionCount: number;
+    accountCount: number;
+  }> {
     const errors: string[] = [];
 
+    const txCountRow = await this.dbMgr.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM ledger_transactions'
+    );
+    const accCountRow = await this.dbMgr.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM ledger_accounts'
+    );
+
     // Check 1: Every transaction has balanced debits and credits per asset
-    const transactions = this.dbMgr.query<LedgerTransactionRecord>('SELECT * FROM ledger_transactions');
-    for (const tx of transactions) {
-      const entries = this.dbMgr.query<LedgerEntryRecord>(
-        'SELECT * FROM ledger_entries WHERE transaction_id = ?',
-        [tx.id]
+    const unbalanced = await this.dbMgr.query<{
+      transaction_id: string;
+      asset: string;
+      net: number;
+    }>(
+      `SELECT transaction_id, asset,
+              SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) AS net
+       FROM ledger_entries
+       GROUP BY transaction_id, asset
+       HAVING SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) != 0`
+    );
+    for (const row of unbalanced) {
+      errors.push(
+        `Transaction ${row.transaction_id} is unbalanced for ${row.asset}: net delta ${row.net}`
       );
-
-      const netPerAsset = new Map<string, number>();
-      for (const e of entries) {
-        const net = (e.entry_type === 'CREDIT' ? 1 : -1) * e.amount;
-        netPerAsset.set(e.asset, (netPerAsset.get(e.asset) || 0) + net);
-      }
-
-      for (const [asset, net] of netPerAsset.entries()) {
-        if (net !== 0) {
-          errors.push(`Transaction ${tx.id} (${tx.idempotency_key}) is unbalanced for ${asset}: net delta ${net}`);
-        }
-      }
     }
 
     // Check 2: Account balance equals sum of its entries
-    const accounts = this.dbMgr.query<LedgerAccountRecord>('SELECT * FROM ledger_accounts');
-    for (const acc of accounts) {
-      const entries = this.dbMgr.query<LedgerEntryRecord>(
-        'SELECT entry_type, amount FROM ledger_entries WHERE account_id = ?',
-        [acc.id]
+    const mismatchedAccounts = await this.dbMgr.query<{
+      id: string;
+      balance: number;
+      computed: number;
+    }>(
+      `SELECT a.id, a.balance,
+              COALESCE(SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END), 0) AS computed
+       FROM ledger_accounts a
+       LEFT JOIN ledger_entries e ON e.account_id = a.id
+       GROUP BY a.id, a.balance
+       HAVING a.balance != COALESCE(SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)`
+    );
+    for (const acc of mismatchedAccounts) {
+      errors.push(
+        `Account ${acc.id} balance mismatch: recorded ${acc.balance}, computed from entries ${acc.computed}`
       );
-      let calculatedBalance = 0;
-      for (const e of entries) {
-        calculatedBalance += e.entry_type === 'CREDIT' ? e.amount : -e.amount;
-      }
-      if (acc.balance !== calculatedBalance) {
-        errors.push(
-          `Account ${acc.id} balance mismatch: recorded ${acc.balance}, computed from entries ${calculatedBalance}`
-        );
-      }
     }
 
     return {
       isValid: errors.length === 0,
       errors,
-      transactionCount: transactions.length,
-      accountCount: accounts.length,
+      transactionCount: Number(txCountRow?.cnt || 0),
+      accountCount: Number(accCountRow?.cnt || 0),
     };
   }
 }

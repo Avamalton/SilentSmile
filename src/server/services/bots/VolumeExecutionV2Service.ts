@@ -165,9 +165,9 @@ export class VolumeExecutionV2Service {
     throw new Error('Forbidden: Insufficient privileges to modify this volume bot');
   }
 
-  private assertAccountExists(accountId: string, executionMode: VolumeBotExecutionMode): void {
+  private async assertAccountExists(accountId: string, executionMode: VolumeBotExecutionMode): Promise<void> {
     if (executionMode === 'SIMULATION') return;
-    const user = this.dbMgr.queryOne<{ id: string; status: string }>('SELECT id, status FROM users WHERE id = ?', [accountId]);
+    const user = await this.dbMgr.queryOne<{ id: string; status: string }>('SELECT id, status FROM users WHERE id = ?', [accountId], 'worker');
     if (!user) {
       throw new Error(`Execution account "${accountId}" does not exist for LIVE execution`);
     }
@@ -184,10 +184,10 @@ export class VolumeExecutionV2Service {
     return this.engineManager.getPairConfig(resolved);
   }
 
-  private normalizeAndValidateConfig(
+  private async normalizeAndValidateConfig(
     raw: Partial<VolumeBotConfig>,
     actor: BotActor
-  ): { config: VolumeBotConfig; pair: MarketPairConfig; targetQtyAtomic: bigint } {
+  ): Promise<{ config: VolumeBotConfig; pair: MarketPairConfig; targetQtyAtomic: bigint }> {
     if (!raw.pairId) throw new Error('pairId is required');
     const pair = this.getPairConfigStrict(raw.pairId);
 
@@ -205,7 +205,7 @@ export class VolumeExecutionV2Service {
     }
 
     const accountId = (raw.accountId || (actor.role === 'admin' ? 'usr_mm_01' : actor.userId)).trim();
-    this.assertAccountExists(accountId, executionMode);
+    await this.assertAccountExists(accountId, executionMode);
 
     const executionSide: VolumeBotSide = raw.executionSide === 'SELL' ? 'SELL' : 'BUY';
     const validStrategies: VolumeBotStrategy[] = [
@@ -339,16 +339,20 @@ export class VolumeExecutionV2Service {
   // CRUD, LIFECYCLE, CLONE, MIGRATION & VERSION ROLLBACK
   // =========================================================================
 
-  public createBot(rawConfig: Partial<VolumeBotConfig>, actor: BotActor, options?: { deploy?: boolean; migratedFromLegacyId?: string }): VolumeBotDTO {
-    const { config, pair, targetQtyAtomic } = this.normalizeAndValidateConfig(rawConfig, actor);
+  public async createBot(
+    rawConfig: Partial<VolumeBotConfig>,
+    actor: BotActor,
+    options?: { deploy?: boolean; migratedFromLegacyId?: string }
+  ): Promise<VolumeBotDTO> {
+    const { config, pair, targetQtyAtomic } = await this.normalizeAndValidateConfig(rawConfig, actor);
     const botId = `vbot_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = Date.now();
     const status: VolumeBotStatus = options?.deploy ? 'READY' : 'DRAFT';
     const checkpoint = defaultCheckpoint();
     const riskState = defaultRiskState();
 
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      await this.dbMgr.execute(
         `INSERT INTO volume_bots (
           id, name, owner_id, account_id, pair_id, environment, execution_mode, execution_side,
           strategy, status, enabled, config_version, config_json, target_qty_atomic, remaining_qty_atomic,
@@ -376,21 +380,22 @@ export class VolumeExecutionV2Service {
           options?.migratedFromLegacyId || null,
           now,
           now,
-        ]
+        ],
+        'worker'
       );
 
-      this.saveConfigVersionSnapshot(botId, 1, config, actor.userId, options?.migratedFromLegacyId ? 'MIGRATED_FROM_LEGACY' : 'INITIAL_CREATE');
-      this.insertLog(botId, config.executionMode, 'INFO', 'BOT_CREATED', `Volume Bot "${config.botName}" created on ${pair.id} (${config.executionMode}/${config.environment})`, {
+      await this.saveConfigVersionSnapshot(botId, 1, config, actor.userId, options?.migratedFromLegacyId ? 'MIGRATED_FROM_LEGACY' : 'INITIAL_CREATE');
+      await this.insertLog(botId, config.executionMode, 'INFO', 'BOT_CREATED', `Volume Bot "${config.botName}" created on ${pair.id} (${config.executionMode}/${config.environment})`, {
         strategy: config.strategy,
         targetVolume: config.targetVolume,
       });
-    });
+    }, { lane: 'worker' });
 
     return this.getBotById(botId, actor);
   }
 
-  public updateBot(botId: string, rawConfig: Partial<VolumeBotConfig>, actor: BotActor): VolumeBotDTO {
-    const row = this.getRowStrict(botId);
+  public async updateBot(botId: string, rawConfig: Partial<VolumeBotConfig>, actor: BotActor): Promise<VolumeBotDTO> {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === 'RUNNING') {
       throw new Error('Pause or stop the bot before editing configuration');
@@ -398,12 +403,12 @@ export class VolumeExecutionV2Service {
 
     const existingConfig = this.parseConfig(row);
     const merged: Partial<VolumeBotConfig> = { ...existingConfig, ...rawConfig };
-    const { config, pair, targetQtyAtomic } = this.normalizeAndValidateConfig(merged, actor);
+    const { config, pair, targetQtyAtomic } = await this.normalizeAndValidateConfig(merged, actor);
 
     const executedQtyAtomic = PrecisionMath.safeBigInt(row.executed_qty_atomic);
     const remainingQtyAtomic =
       targetQtyAtomic > executedQtyAtomic ? targetQtyAtomic - executedQtyAtomic : 0n;
-    const nextVersion = row.config_version + 1;
+    const nextVersion = Number(row.config_version) + 1;
     const now = Date.now();
 
     let nextStatus: VolumeBotStatus = row.status;
@@ -411,8 +416,8 @@ export class VolumeExecutionV2Service {
       nextStatus = 'READY';
     }
 
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+    await this.dbMgr.runInTransaction(async () => {
+      await this.dbMgr.execute(
         `UPDATE volume_bots
          SET name = ?, account_id = ?, pair_id = ?, environment = ?, execution_mode = ?,
              execution_side = ?, strategy = ?, status = ?, config_version = ?, config_json = ?,
@@ -433,66 +438,69 @@ export class VolumeExecutionV2Service {
           remainingQtyAtomic.toString(),
           now,
           botId,
-        ]
+        ],
+        'worker'
       );
-      this.saveConfigVersionSnapshot(botId, nextVersion, config, actor.userId, 'CONFIG_UPDATED');
-      this.insertLog(botId, config.executionMode, 'INFO', 'BOT_CONFIG_UPDATED', `Configuration updated to v${nextVersion}`, {
+      await this.saveConfigVersionSnapshot(botId, nextVersion, config, actor.userId, 'CONFIG_UPDATED');
+      await this.insertLog(botId, config.executionMode, 'INFO', 'BOT_CONFIG_UPDATED', `Configuration updated to v${nextVersion}`, {
         strategy: config.strategy,
         targetVolume: config.targetVolume,
       });
-    });
+    }, { lane: 'worker' });
 
     return this.getBotById(botId, actor);
   }
 
-  public rollbackBotConfig(botId: string, targetVersion: number, actor: BotActor): VolumeBotDTO {
-    const row = this.getRowStrict(botId);
+  public async rollbackBotConfig(botId: string, targetVersion: number, actor: BotActor): Promise<VolumeBotDTO> {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === 'RUNNING') {
       throw new Error('Pause or stop the bot before rolling back configuration');
     }
 
-    const snap = this.dbMgr.queryOne<{ config_json: string }>(
+    const snap = await this.dbMgr.queryOne<{ config_json: string }>(
       'SELECT config_json FROM volume_bot_config_versions WHERE bot_id = ? AND config_version = ?',
-      [botId, targetVersion]
+      [botId, targetVersion],
+      'worker'
     );
     if (!snap) {
       throw new Error(`Configuration version v${targetVersion} not found for bot ${botId}`);
     }
 
     const parsed = JSON.parse(snap.config_json) as Partial<VolumeBotConfig>;
-    const updated = this.updateBot(botId, parsed, actor);
-    this.insertLog(botId, updated.executionMode, 'WARN', 'CONFIG_ROLLBACK', `Rolled back configuration from snapshot v${targetVersion}`, {
+    const updated = await this.updateBot(botId, parsed, actor);
+    await this.insertLog(botId, updated.executionMode, 'WARN', 'CONFIG_ROLLBACK', `Rolled back configuration from snapshot v${targetVersion}`, {
       restoredVersion: targetVersion,
       newVersion: updated.configVersion,
     });
     return updated;
   }
 
-  public deployBot(botId: string, actor: BotActor): VolumeBotDTO {
-    const row = this.getRowStrict(botId);
+  public async deployBot(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status === 'RUNNING') {
       throw new Error('Bot is already RUNNING');
     }
 
     const config = this.parseConfig(row);
-    this.assertAccountExists(row.account_id, row.execution_mode);
+    await this.assertAccountExists(row.account_id, row.execution_mode);
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'READY', emergency_stopped = 0, last_error = NULL, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      'worker'
     );
-    this.insertLog(botId, config.executionMode, 'INFO', 'BOT_DEPLOYED', `Bot deployed and ready on ${row.pair_id}`);
+    await this.insertLog(botId, config.executionMode, 'INFO', 'BOT_DEPLOYED', `Bot deployed and ready on ${row.pair_id}`);
     return this.getBotById(botId, actor);
   }
 
   public async startBot(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
 
     const config = this.parseConfig(row);
-    this.assertAccountExists(row.account_id, row.execution_mode);
+    await this.assertAccountExists(row.account_id, row.execution_mode);
 
     const remaining = PrecisionMath.safeBigInt(row.remaining_qty_atomic);
     if (config.autoStopOnTarget && remaining <= 0n) {
@@ -510,33 +518,35 @@ export class VolumeExecutionV2Service {
     checkpoint.nextScheduledAt = 0;
     checkpoint.lastActionReason = 'STARTED';
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots
        SET status = 'RUNNING', enabled = 1, emergency_stopped = 0, last_error = NULL,
            checkpoint_json = ?, risk_state_json = ?, updated_at = ?
        WHERE id = ?`,
-      [JSON.stringify(checkpoint), JSON.stringify(riskState), Date.now(), botId]
+      [JSON.stringify(checkpoint), JSON.stringify(riskState), Date.now(), botId],
+      'worker'
     );
-    this.insertLog(botId, config.executionMode, 'INFO', 'BOT_STARTED', `Bot started in ${config.executionMode} mode (${config.strategy})`);
+    await this.insertLog(botId, config.executionMode, 'INFO', 'BOT_STARTED', `Bot started in ${config.executionMode} mode (${config.strategy})`);
 
     return this.getBotById(botId, actor);
   }
 
   public async pauseBot(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
 
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, 'BOT_PAUSED');
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      'worker'
     );
-    this.insertLog(botId, row.execution_mode, 'INFO', 'BOT_PAUSED', `Bot paused (cancelled ${cancelledCount} bot-owned open orders)`);
+    await this.insertLog(botId, row.execution_mode, 'INFO', 'BOT_PAUSED', `Bot paused (cancelled ${cancelledCount} bot-owned open orders)`);
     return this.getBotById(botId, actor);
   }
 
   public async resumeBot(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     if (row.status !== 'PAUSED' && row.status !== 'READY' && row.status !== 'STOPPED' && row.status !== 'RISK_LOCKED') {
       throw new Error(`Cannot resume bot from status ${row.status}`);
@@ -545,20 +555,21 @@ export class VolumeExecutionV2Service {
   }
 
   public async stopBot(botId: string, actor: BotActor, reason: string = 'BOT_STOPPED'): Promise<VolumeBotDTO> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
 
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, reason);
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'STOPPED', enabled = 0, updated_at = ? WHERE id = ?`,
-      [Date.now(), botId]
+      [Date.now(), botId],
+      'worker'
     );
-    this.insertLog(botId, row.execution_mode, 'INFO', 'BOT_STOPPED', `Bot stopped (${reason}); cancelled ${cancelledCount} bot-owned open orders`);
+    await this.insertLog(botId, row.execution_mode, 'INFO', 'BOT_STOPPED', `Bot stopped (${reason}); cancelled ${cancelledCount} bot-owned open orders`);
     return this.getBotById(botId, actor);
   }
 
   public async emergencyStopBot(botId: string, actor: BotActor, reason: string = 'OPERATOR_EMERGENCY_STOP'): Promise<VolumeBotDTO> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
 
     const cancelledCount = await this.cancelBotOwnedOpenOrders(row, reason);
@@ -567,19 +578,20 @@ export class VolumeExecutionV2Service {
     riskState.riskLocked = true;
     riskState.riskLockReason = reason;
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots
        SET status = 'STOPPED', enabled = 0, emergency_stopped = 1, last_error = ?,
            risk_state_json = ?, updated_at = ?
        WHERE id = ?`,
-      [reason, JSON.stringify(riskState), Date.now(), botId]
+      [reason, JSON.stringify(riskState), Date.now(), botId],
+      'worker'
     );
-    this.insertLog(botId, row.execution_mode, 'RISK', 'EMERGENCY_STOP', `Emergency stop triggered: ${reason} (cancelled ${cancelledCount} bot-owned orders)`);
+    await this.insertLog(botId, row.execution_mode, 'RISK', 'EMERGENCY_STOP', `Emergency stop triggered: ${reason} (cancelled ${cancelledCount} bot-owned orders)`);
     return this.getBotById(botId, actor);
   }
 
-  public cloneBot(botId: string, actor: BotActor): VolumeBotDTO {
-    const row = this.getRowStrict(botId);
+  public async cloneBot(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     const cfg = this.parseConfig(row);
     return this.createBot(
@@ -593,17 +605,18 @@ export class VolumeExecutionV2Service {
   }
 
   public async deleteBot(botId: string, actor: BotActor): Promise<void> {
-    const row = this.getRowStrict(botId);
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForWrite(actor, row);
     await this.cancelBotOwnedOpenOrders(row, 'BOT_DELETED');
-    this.dbMgr.execute('DELETE FROM volume_bots WHERE id = ?', [botId]);
+    await this.dbMgr.execute('DELETE FROM volume_bots WHERE id = ?', [botId], 'worker');
   }
 
-  public migrateLegacyAutoTradeBot(input: LegacyAutoTradeInput, actor: BotActor): VolumeBotDTO {
+  public async migrateLegacyAutoTradeBot(input: LegacyAutoTradeInput, actor: BotActor): Promise<VolumeBotDTO> {
     const legacyKey = input.id || `legacy_${input.targetPair}`;
-    const existing = this.dbMgr.queryOne<VolumeBotRow>(
+    const existing = await this.dbMgr.queryOne<VolumeBotRow>(
       'SELECT * FROM volume_bots WHERE migrated_from_legacy_id = ?',
-      [legacyKey]
+      [legacyKey],
+      'worker'
     );
     if (existing) {
       return this.toDTO(existing);
@@ -615,7 +628,7 @@ export class VolumeExecutionV2Service {
     const defaultLot = PrecisionMath.formatAtomicToDecimal(BigInt(pair.minOrderSize), pair.basePrecision);
     const defaultTick = pair.quotePrecision === 0 ? '100' : PrecisionMath.formatAtomicToDecimal(1n, pair.quotePrecision);
 
-    const created = this.createBot(
+    const created = await this.createBot(
       {
         botName: `${pair.id} Volume Bot (Migrated)`,
         presetId: 'CUSTOM',
@@ -664,7 +677,7 @@ export class VolumeExecutionV2Service {
   // READS & QUERIES
   // =========================================================================
 
-  public listBots(actor: BotActor, filters?: { environment?: string; executionMode?: string; pairId?: string }): VolumeBotDTO[] {
+  public async listBots(actor: BotActor, filters?: { environment?: string; executionMode?: string; pairId?: string }): Promise<VolumeBotDTO[]> {
     let sql = 'SELECT * FROM volume_bots WHERE 1=1';
     const params: any[] = [];
 
@@ -692,55 +705,62 @@ export class VolumeExecutionV2Service {
     }
 
     sql += ' ORDER BY updated_at DESC';
-    const rows = this.dbMgr.query<VolumeBotRow>(sql, params);
-    return rows.map((r) => this.toDTO(r));
+    const rows = await this.dbMgr.query<VolumeBotRow>(sql, params, 'worker');
+    return Promise.all(rows.map((r) => this.toDTO(r)));
   }
 
-  public getBotById(botId: string, actor: BotActor): VolumeBotDTO {
-    let row = this.getRowStrict(botId);
+  public async getBotById(botId: string, actor: BotActor): Promise<VolumeBotDTO> {
+    let row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     if (row.execution_mode === 'LIVE') {
-      this.reconcileBotOrdersAndTradesSync(row, this.getPairConfigStrict(row.pair_id), Date.now());
-      row = this.getRowStrict(botId);
+      await this.reconcileBotOrdersAndTrades(row, this.getPairConfigStrict(row.pair_id), Date.now());
+      row = await this.getRowStrict(botId);
     }
     return this.toDTO(row);
   }
 
-  public getBotHistory(botId: string, actor: BotActor, limit: number = 100) {
-    let row = this.getRowStrict(botId);
+  public async getBotHistory(botId: string, actor: BotActor, limit: number = 100) {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     if (row.execution_mode === 'LIVE') {
-      this.reconcileBotOrdersAndTradesSync(row, this.getPairConfigStrict(row.pair_id), Date.now());
+      await this.reconcileBotOrdersAndTrades(row, this.getPairConfigStrict(row.pair_id), Date.now());
     }
     const safeLimit = Math.max(1, Math.min(500, limit));
 
-    const orders = this.dbMgr.query<VolumeBotOrderRow>(
-      'SELECT * FROM volume_bot_orders WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?',
-      [botId, safeLimit]
-    );
-    const trades = this.dbMgr.query<VolumeBotTradeRow>(
-      'SELECT * FROM volume_bot_trades WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?',
-      [botId, safeLimit]
-    );
-    const simEvents = this.dbMgr.query<any>(
-      'SELECT * FROM volume_bot_sim_events WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?',
-      [botId, safeLimit]
-    );
-    const configVersions = this.dbMgr.query<any>(
-      'SELECT id, bot_id, config_version, changed_by, reason, created_at FROM volume_bot_config_versions WHERE bot_id = ? ORDER BY config_version DESC LIMIT 50',
-      [botId]
-    );
+    const [orders, trades, simEvents, configVersions] = await Promise.all([
+      this.dbMgr.query<VolumeBotOrderRow>(
+        'SELECT * FROM volume_bot_orders WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?',
+        [botId, safeLimit],
+        'worker'
+      ),
+      this.dbMgr.query<VolumeBotTradeRow>(
+        'SELECT * FROM volume_bot_trades WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?',
+        [botId, safeLimit],
+        'worker'
+      ),
+      this.dbMgr.query<any>(
+        'SELECT * FROM volume_bot_sim_events WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?',
+        [botId, safeLimit],
+        'worker'
+      ),
+      this.dbMgr.query<any>(
+        'SELECT id, bot_id, config_version, changed_by, reason, created_at FROM volume_bot_config_versions WHERE bot_id = ? ORDER BY config_version DESC LIMIT 50',
+        [botId],
+        'worker'
+      ),
+    ]);
 
     return { orders, trades, simEvents, configVersions };
   }
 
-  public getBotLogs(botId: string, actor: BotActor, limit: number = 100): VolumeBotLogRow[] {
-    const row = this.getRowStrict(botId);
+  public async getBotLogs(botId: string, actor: BotActor, limit: number = 100): Promise<VolumeBotLogRow[]> {
+    const row = await this.getRowStrict(botId);
     this.assertAuthorizedForRead(actor, row);
     const safeLimit = Math.max(1, Math.min(500, limit));
     return this.dbMgr.query<VolumeBotLogRow>(
       'SELECT * FROM volume_bot_logs WHERE bot_id = ? ORDER BY timestamp DESC LIMIT ?',
-      [botId, safeLimit]
+      [botId, safeLimit],
+      'worker'
     );
   }
 
@@ -749,8 +769,10 @@ export class VolumeExecutionV2Service {
   // =========================================================================
 
   public async executeSchedulerTick(nowMs: number = Date.now()): Promise<void> {
-    const runningBots = this.dbMgr.query<VolumeBotRow>(
-      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0"
+    const runningBots = await this.dbMgr.query<VolumeBotRow>(
+      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0",
+      [],
+      'worker'
     );
     for (const botRow of runningBots) {
       await this.executeBotCycle(botRow.id, nowMs);
@@ -759,12 +781,12 @@ export class VolumeExecutionV2Service {
 
   public async executeBotCycle(botId: string, nowMs: number = Date.now()): Promise<VolumeBotDTO> {
     if (this.processingBotIds.has(botId)) {
-      return this.toDTO(this.getRowStrict(botId));
+      return this.toDTO(await this.getRowStrict(botId));
     }
     this.processingBotIds.add(botId);
 
     try {
-      let row = this.getRowStrict(botId);
+      let row = await this.getRowStrict(botId);
       if (row.status !== 'RUNNING' || !row.enabled || row.emergency_stopped) {
         return this.toDTO(row);
       }
@@ -777,63 +799,65 @@ export class VolumeExecutionV2Service {
       // 0. Daily limit rollover check
       const today = currentUtcDay();
       if (row.daily_reset_day !== today) {
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           "UPDATE volume_bots SET daily_executed_quote_atomic = '0', daily_reset_day = ?, updated_at = ? WHERE id = ?",
-          [today, nowMs, botId]
+          [today, nowMs, botId],
+          'worker'
         );
-        row = this.getRowStrict(botId);
+        row = await this.getRowStrict(botId);
       }
 
       // 1. Reconcile existing open orders & trades from authoritative DB BEFORE computing next slice
       await this.reconcileBotOrdersAndTrades(row, pair, nowMs);
-      row = this.getRowStrict(botId);
+      row = await this.getRowStrict(botId);
 
       // 2. Check target completion (strictly from persisted executed trades)
       const remainingQty = PrecisionMath.safeBigInt(row.remaining_qty_atomic);
       if (config.autoStopOnTarget && remainingQty <= 0n) {
         await this.cancelBotOwnedOpenOrders(row, 'TARGET_COMPLETED');
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           `UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?`,
-          [nowMs, botId]
+          [nowMs, botId],
+          'worker'
         );
-        this.insertLog(botId, row.execution_mode, 'EXECUTION', 'TARGET_COMPLETED', 'Target execution volume reached 100% from verified trade records');
-        return this.toDTO(this.getRowStrict(botId));
+        await this.insertLog(botId, row.execution_mode, 'EXECUTION', 'TARGET_COMPLETED', 'Target execution volume reached 100% from verified trade records');
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 3. Cancel expired bot-owned orders & track partial fill retries
       await this.expireTimedOutOrders(row, config, checkpoint, riskState, nowMs);
-      row = this.getRowStrict(botId);
+      row = await this.getRowStrict(botId);
 
       // Check partial fill retry limit
       if (checkpoint.lastSliceRetryCount > config.partialFillRetryLimit && config.partialFillRetryLimit > 0) {
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
         await this.lockBotRisk(row, riskState, `PARTIAL_FILL_RETRY_LIMIT_EXCEEDED (${checkpoint.lastSliceRetryCount}/${config.partialFillRetryLimit})`, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 4. Market trading status check
       if (!pair.isActive || pair.tradingStatus !== 'OPEN') {
         checkpoint.lastActionReason = `MARKET_NOT_OPEN (${pair.tradingStatus})`;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 5. Execution window & cooldown checks
       if (config.executionWindowStartMs && nowMs < config.executionWindowStartMs) {
         checkpoint.lastActionReason = 'BEFORE_EXECUTION_WINDOW';
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (config.executionWindowEndMs && nowMs > config.executionWindowEndMs) {
         await this.cancelBotOwnedOpenOrders(row, 'EXECUTION_WINDOW_ENDED');
-        this.dbMgr.execute("UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId]);
-        this.insertLog(botId, row.execution_mode, 'INFO', 'WINDOW_ENDED', 'Execution window ended; bot paused');
-        return this.toDTO(this.getRowStrict(botId));
+        await this.dbMgr.execute("UPDATE volume_bots SET status = 'PAUSED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId], 'worker');
+        await this.insertLog(botId, row.execution_mode, 'INFO', 'WINDOW_ENDED', 'Execution window ended; bot paused');
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (checkpoint.cooldownUntil > nowMs) {
         checkpoint.lastActionReason = 'COOLDOWN_ACTIVE';
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       if (checkpoint.nextScheduledAt > nowMs) {
         return this.toDTO(row);
@@ -844,55 +868,55 @@ export class VolumeExecutionV2Service {
       checkpoint.recentOrderTimestamps = (checkpoint.recentOrderTimestamps || []).filter((ts) => ts >= oneMinuteAgo);
       if (checkpoint.recentOrderTimestamps.length >= config.maxOrdersPerMinute) {
         checkpoint.lastActionReason = 'RATE_LIMIT_MAX_ORDERS_PER_MIN';
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 7. Open orders cap check
-      const openBotOrders = this.getOpenBotOrders(botId);
+      const openBotOrders = await this.getOpenBotOrders(botId);
       riskState.openOrdersCount = openBotOrders.length;
       if (openBotOrders.length >= config.maxOpenOrders) {
         checkpoint.lastActionReason = `MAX_OPEN_ORDERS_REACHED (${openBotOrders.length}/${config.maxOpenOrders})`;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // For ICEBERG, wait until active visible clip resolves before placing next clip
       if (config.strategy === 'ICEBERG' && openBotOrders.length > 0) {
         checkpoint.lastActionReason = 'ICEBERG_WAITING_VISIBLE_CLIP';
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 8. Reference price & stale data protection
-      const refCheck = this.resolveReferencePriceAtomic(pair, config, nowMs);
+      const refCheck = await this.resolveReferencePriceAtomic(pair, config, nowMs);
       if (!refCheck.ok || refCheck.priceAtomic <= 0n) {
         if (refCheck.stale) riskState.staleDataBlocked = true;
         checkpoint.lastActionReason = refCheck.reason;
         checkpoint.cooldownUntil = nowMs + config.cooldownAfterFailureMs;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        this.insertLog(botId, row.execution_mode, 'RISK', 'REF_PRICE_BLOCKED', refCheck.reason);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.insertLog(botId, row.execution_mode, 'RISK', 'REF_PRICE_BLOCKED', refCheck.reason);
+        return this.toDTO(await this.getRowStrict(botId));
       }
       riskState.staleDataBlocked = false;
       const refPriceAtomic = refCheck.priceAtomic;
       checkpoint.lastReferencePriceAtomic = refPriceAtomic.toString();
 
       // 9. Determine strategy slice size & limit price
-      const plan = this.planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs);
+      const plan = await this.planStrategySlice(row, config, pair, refPriceAtomic, openBotOrders, nowMs);
       if (!plan.ok) {
         if (plan.riskCode === 'COLLAR') riskState.collarBreaches += 1;
         if (plan.riskCode === 'SLIPPAGE') riskState.slippageBreaches += 1;
         if (plan.riskCode === 'STP') riskState.stpInterceptions += 1;
         checkpoint.lastActionReason = plan.reason;
         checkpoint.nextScheduledAt = nowMs + this.computeNextDelayMs(config, checkpoint.sliceIndex);
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
-        this.insertLog(botId, row.execution_mode, plan.riskCode ? 'RISK' : 'WARN', plan.riskCode || 'SLICE_SKIPPED', plan.reason);
-        return this.toDTO(this.getRowStrict(botId));
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.insertLog(botId, row.execution_mode, plan.riskCode ? 'RISK' : 'WARN', plan.riskCode || 'SLICE_SKIPPED', plan.reason);
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 10. Pre-trade Risk, Exposure, Inventory & Balance checks (ZERO artificial balance injection!)
-      const riskDecision = this.checkPreTradeRiskAndBalances(
+      const riskDecision = await this.checkPreTradeRiskAndBalances(
         row,
         config,
         pair,
@@ -907,13 +931,13 @@ export class VolumeExecutionV2Service {
         checkpoint.consecutiveFailures += 1;
         checkpoint.cooldownUntil = nowMs + config.cooldownAfterFailureMs;
         checkpoint.lastActionReason = formattedReason;
-        this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+        await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
         if (riskDecision.hardLock) {
           await this.lockBotRisk(row, riskState, formattedReason, nowMs);
         } else {
-          this.insertLog(botId, row.execution_mode, 'RISK', riskDecision.code, formattedReason);
+          await this.insertLog(botId, row.execution_mode, 'RISK', riskDecision.code, formattedReason);
         }
-        return this.toDTO(this.getRowStrict(botId));
+        return this.toDTO(await this.getRowStrict(botId));
       }
 
       // 11. Submit order via Idempotency Key (SIMULATION isolated vs LIVE MatchingEngine)
@@ -940,17 +964,17 @@ export class VolumeExecutionV2Service {
       checkpoint.nextScheduledAt = nowMs + this.computeNextDelayMs(config, checkpoint.sliceIndex);
       checkpoint.lastActionReason = 'ORDER_SUBMITTED';
 
-      this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
+      await this.saveCheckpointAndRisk(botId, checkpoint, riskState, nowMs);
 
       // Re-check completion immediately if fills completed target
-      const refreshed = this.getRowStrict(botId);
+      const refreshed = await this.getRowStrict(botId);
       if (config.autoStopOnTarget && PrecisionMath.safeBigInt(refreshed.remaining_qty_atomic) <= 0n) {
         await this.cancelBotOwnedOpenOrders(refreshed, 'TARGET_COMPLETED');
-        this.dbMgr.execute("UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId]);
-        this.insertLog(botId, refreshed.execution_mode, 'EXECUTION', 'TARGET_COMPLETED', 'Target volume completed 100%');
+        await this.dbMgr.execute("UPDATE volume_bots SET status = 'COMPLETED', enabled = 0, updated_at = ? WHERE id = ?", [nowMs, botId], 'worker');
+        await this.insertLog(botId, refreshed.execution_mode, 'EXECUTION', 'TARGET_COMPLETED', 'Target volume completed 100%');
       }
 
-      return this.toDTO(this.getRowStrict(botId));
+      return this.toDTO(await this.getRowStrict(botId));
     } finally {
       this.processingBotIds.delete(botId);
     }
@@ -967,21 +991,22 @@ export class VolumeExecutionV2Service {
     amountAtomic: bigint;
     nowMs?: number;
   }): Promise<{ order: VolumeBotOrderRow; duplicate: boolean }> {
-    const existing = this.dbMgr.queryOne<VolumeBotOrderRow>(
+    const existing = await this.dbMgr.queryOne<VolumeBotOrderRow>(
       'SELECT * FROM volume_bot_orders WHERE idempotency_key = ?',
-      [params.idempotencyKey]
+      [params.idempotencyKey],
+      'worker'
     );
     if (existing) {
       return { order: existing, duplicate: true };
     }
 
-    const row = this.getRowStrict(params.botId);
+    const row = await this.getRowStrict(params.botId);
     const config = this.parseConfig(row);
     const pair = this.getPairConfigStrict(row.pair_id);
     const checkpoint = this.parseCheckpoint(row);
     const riskState = this.parseRiskState(row);
     const nowMs = params.nowMs ?? Date.now();
-    const refCheck = this.resolveReferencePriceAtomic(pair, config, nowMs);
+    const refCheck = await this.resolveReferencePriceAtomic(pair, config, nowMs);
     const refPriceAtomic = refCheck.priceAtomic > 0n ? refCheck.priceAtomic : params.priceAtomic;
 
     await this.submitPlannedSliceOrder({
@@ -997,9 +1022,10 @@ export class VolumeExecutionV2Service {
       nowMs,
     });
 
-    const created = this.dbMgr.queryOne<VolumeBotOrderRow>(
+    const created = await this.dbMgr.queryOne<VolumeBotOrderRow>(
       'SELECT * FROM volume_bot_orders WHERE idempotency_key = ?',
-      [params.idempotencyKey]
+      [params.idempotencyKey],
+      'worker'
     );
     if (!created) throw new Error('Order persistence failed');
     return { order: created, duplicate: false };
@@ -1020,9 +1046,10 @@ export class VolumeExecutionV2Service {
     const { row, config, pair, orderPriceAtomic, sliceQtyAtomic, refPriceAtomic, idempotencyKey, nowMs } = params;
 
     // Idempotency guard
-    const dup = this.dbMgr.queryOne<VolumeBotOrderRow>(
+    const dup = await this.dbMgr.queryOne<VolumeBotOrderRow>(
       'SELECT * FROM volume_bot_orders WHERE idempotency_key = ?',
-      [idempotencyKey]
+      [idempotencyKey],
+      'worker'
     );
     if (dup) return;
 
@@ -1031,7 +1058,7 @@ export class VolumeExecutionV2Service {
     if (row.execution_mode === 'SIMULATION') {
       // Strictly isolated SIMULATION: NEVER touch ledger_accounts, orders, or real trades!
       const simOrderId = `simord_${crypto.randomBytes(8).toString('hex')}`;
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `INSERT INTO volume_bot_orders (
           id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
           price_atomic, amount_atomic, filled_amount_atomic, remaining_amount_atomic,
@@ -1049,12 +1076,14 @@ export class VolumeExecutionV2Service {
           expiresAt,
           nowMs,
           nowMs,
-        ]
+        ],
+        'worker'
       );
 
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         'UPDATE volume_bots SET submitted_orders_count = submitted_orders_count + 1, accepted_orders_count = accepted_orders_count + 1, last_execution_at = ?, updated_at = ? WHERE id = ?',
-        [nowMs, nowMs, row.id]
+        [nowMs, nowMs, row.id],
+        'worker'
       );
 
       // Evaluate simulated fill strictly against read-only book liquidity (without mutating real book/ledger!)
@@ -1067,16 +1096,17 @@ export class VolumeExecutionV2Service {
         const { feeAtomic } = PrecisionMath.calculateFeeBpsAtomic(feeBaseSource, feeBps);
         const slippageBps = Number(PrecisionMath.computePriceDeviationBps(simMatch.execPriceAtomic, refPriceAtomic));
 
-        this.dbMgr.runInTransaction(() => {
+        await this.dbMgr.runInTransaction(async () => {
           const remainingAfter = sliceQtyAtomic - simMatch.filledAtomic;
           const nextOrdStatus = remainingAfter === 0n ? 'FILLED' : 'PARTIALLY_FILLED';
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `UPDATE volume_bot_orders
              SET filled_amount_atomic = ?, remaining_amount_atomic = ?, status = ?, updated_at = ?
              WHERE id = ?`,
-            [simMatch.filledAtomic.toString(), remainingAfter.toString(), nextOrdStatus, nowMs, simOrderId]
+            [simMatch.filledAtomic.toString(), remainingAfter.toString(), nextOrdStatus, nowMs, simOrderId],
+            'worker'
           );
-          this.dbMgr.execute(
+          await this.dbMgr.execute(
             `INSERT INTO volume_bot_sim_events (
               id, bot_id, pair_id, event_type, side, price_atomic, amount_atomic, quote_total_atomic,
               fee_atomic, order_id, trade_id, details_json, timestamp
@@ -1094,9 +1124,10 @@ export class VolumeExecutionV2Service {
               simTradeId,
               JSON.stringify({ strategy: config.strategy, referencePriceAtomic: refPriceAtomic.toString() }),
               nowMs,
-            ]
+            ],
+            'worker'
           );
-          this.recordBotTradeAtomic({
+          await this.recordBotTradeAtomic({
             botId: row.id,
             tradeId: simTradeId,
             orderId: simOrderId,
@@ -1112,9 +1143,9 @@ export class VolumeExecutionV2Service {
             timestamp: nowMs,
             orderStatusAfter: nextOrdStatus,
           });
-        });
+        }, { lane: 'worker' });
 
-        this.insertLog(
+        await this.insertLog(
           row.id,
           'SIMULATION',
           'EXECUTION',
@@ -1123,7 +1154,7 @@ export class VolumeExecutionV2Service {
           { orderId: simOrderId, tradeId: simTradeId, slippageBps }
         );
       } else {
-        this.insertLog(
+        await this.insertLog(
           row.id,
           'SIMULATION',
           'INFO',
@@ -1139,7 +1170,7 @@ export class VolumeExecutionV2Service {
     const engine = this.engineManager.getEngine(pair.id);
     const liveOrderId = `vord_${crypto.randomBytes(8).toString('hex')}`;
 
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_orders (
         id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
         price_atomic, amount_atomic, filled_amount_atomic, remaining_amount_atomic,
@@ -1157,11 +1188,13 @@ export class VolumeExecutionV2Service {
         expiresAt,
         nowMs,
         nowMs,
-      ]
+      ],
+      'worker'
     );
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       'UPDATE volume_bots SET submitted_orders_count = submitted_orders_count + 1, last_execution_at = ?, updated_at = ? WHERE id = ?',
-      [nowMs, nowMs, row.id]
+      [nowMs, nowMs, row.id],
+      'worker'
     );
 
     try {
@@ -1186,20 +1219,22 @@ export class VolumeExecutionV2Service {
           ? 'CANCELLED'
           : 'REJECTED';
 
-      const dbOrder = this.dbMgr.queryOne<any>('SELECT filled_amount, remaining_amount FROM orders WHERE id = ?', [liveOrderId]);
+      const dbOrder = await this.dbMgr.queryOne<any>('SELECT filled_amount, remaining_amount FROM orders WHERE id = ?', [liveOrderId]);
       const filledAtomic = dbOrder ? PrecisionMath.safeBigInt(dbOrder.filled_amount) : 0n;
       const remainingAtomic = dbOrder ? PrecisionMath.safeBigInt(dbOrder.remaining_amount) : sliceQtyAtomic;
 
-      this.dbMgr.runInTransaction(() => {
-        this.dbMgr.execute(
+      await this.dbMgr.runInTransaction(async () => {
+        await this.dbMgr.execute(
           `UPDATE volume_bot_orders
            SET status = ?, filled_amount_atomic = ?, remaining_amount_atomic = ?, updated_at = ?
            WHERE id = ?`,
-          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, liveOrderId]
+          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, liveOrderId],
+          'worker'
         );
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           'UPDATE volume_bots SET accepted_orders_count = accepted_orders_count + 1, updated_at = ? WHERE id = ?',
-          [nowMs, row.id]
+          [nowMs, row.id],
+          'worker'
         );
 
         for (const fill of result.fills) {
@@ -1210,7 +1245,7 @@ export class VolumeExecutionV2Service {
           const feeAsset = row.execution_side === 'BUY' ? pair.baseAsset : pair.quoteAsset;
           const slippageBps = Number(PrecisionMath.computePriceDeviationBps(fillPriceAtomic, refPriceAtomic));
 
-          this.recordBotTradeAtomic({
+          await this.recordBotTradeAtomic({
             botId: row.id,
             tradeId: fill.id,
             orderId: liveOrderId,
@@ -1227,9 +1262,9 @@ export class VolumeExecutionV2Service {
             orderStatusAfter: mappedStatus,
           });
         }
-      });
+      }, { lane: 'worker' });
 
-      this.insertLog(
+      await this.insertLog(
         row.id,
         'LIVE',
         result.fills.length > 0 ? 'EXECUTION' : 'INFO',
@@ -1239,15 +1274,17 @@ export class VolumeExecutionV2Service {
       );
     } catch (err: any) {
       const msg = err?.message || 'MatchingEngine order rejected';
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bot_orders SET status = 'REJECTED', last_error = ?, updated_at = ? WHERE id = ?`,
-        [msg, nowMs, liveOrderId]
+        [msg, nowMs, liveOrderId],
+        'worker'
       );
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         'UPDATE volume_bots SET rejected_orders_count = rejected_orders_count + 1, last_error = ?, updated_at = ? WHERE id = ?',
-        [msg, nowMs, row.id]
+        [msg, nowMs, row.id],
+        'worker'
       );
-      this.insertLog(row.id, 'LIVE', 'ERROR', 'LIVE_ORDER_REJECTED', msg, { orderId: liveOrderId });
+      await this.insertLog(row.id, 'LIVE', 'ERROR', 'LIVE_ORDER_REJECTED', msg, { orderId: liveOrderId });
       throw err;
     }
   }
@@ -1260,7 +1297,7 @@ export class VolumeExecutionV2Service {
    * Records a trade atomically ONLY ONCE per (botId, tradeId, executionMode).
    * Submitted/open/cancelled/rejected orders never call this and never increment executed volume.
    */
-  public recordBotTradeAtomic(params: {
+  public async recordBotTradeAtomic(params: {
     botId: string;
     tradeId: string;
     orderId: string;
@@ -1275,40 +1312,47 @@ export class VolumeExecutionV2Service {
     slippageBps: number;
     timestamp: number;
     orderStatusAfter?: string;
-  }): boolean {
+  }): Promise<boolean> {
     if (params.amountAtomic <= 0n) return false;
 
-    const existing = this.dbMgr.queryOne<{ id: string }>(
-      'SELECT id FROM volume_bot_trades WHERE bot_id = ? AND trade_id = ? AND execution_mode = ?',
-      [params.botId, params.tradeId, params.executionMode]
-    );
-    if (existing) {
-      return false; // Duplicate trade prevented!
-    }
+    return this.dbMgr.runInTransaction(async () => {
+      const existing = await this.dbMgr.queryOne<{ id: string }>(
+        'SELECT id FROM volume_bot_trades WHERE bot_id = ? AND trade_id = ? AND execution_mode = ?',
+        [params.botId, params.tradeId, params.executionMode],
+        'worker'
+      );
+      if (existing) {
+        return false; // Duplicate trade prevented!
+      }
 
-    const bot = this.getRowStrict(params.botId);
-    const targetAtomic = PrecisionMath.safeBigInt(bot.target_qty_atomic);
-    const prevExecutedAtomic = PrecisionMath.safeBigInt(bot.executed_qty_atomic);
-    const prevExecutedQuote = PrecisionMath.safeBigInt(bot.executed_quote_atomic);
-    const prevTotalFees = PrecisionMath.safeBigInt(bot.total_fees_atomic);
-    const prevWeightedNum = PrecisionMath.safeBigInt(bot.weighted_price_num_atomic);
-    const prevDailyQuote =
-      bot.daily_reset_day === currentUtcDay() ? PrecisionMath.safeBigInt(bot.daily_executed_quote_atomic) : 0n;
-    const prevSlippageSum = PrecisionMath.safeBigInt(bot.total_slippage_bps_sum);
+      const bot = await this.dbMgr.queryOne<VolumeBotRow>(
+        'SELECT * FROM volume_bots WHERE id = ? FOR UPDATE',
+        [params.botId],
+        'worker'
+      );
+      if (!bot) throw new Error(`Volume bot "${params.botId}" not found`);
 
-    const nextExecutedAtomic = prevExecutedAtomic + params.amountAtomic;
-    const nextRemainingAtomic = targetAtomic > nextExecutedAtomic ? targetAtomic - nextExecutedAtomic : 0n;
-    const nextExecutedQuote = prevExecutedQuote + params.quoteTotalAtomic;
-    const nextTotalFees = prevTotalFees + params.feeAtomic;
-    const nextWeightedNum = prevWeightedNum + params.priceAtomic * params.amountAtomic;
-    const nextDailyQuote = prevDailyQuote + params.quoteTotalAtomic;
-    const nextSlippageSum = prevSlippageSum + BigInt(Math.max(0, Math.trunc(params.slippageBps)));
+      const targetAtomic = PrecisionMath.safeBigInt(bot.target_qty_atomic);
+      const prevExecutedAtomic = PrecisionMath.safeBigInt(bot.executed_qty_atomic);
+      const prevExecutedQuote = PrecisionMath.safeBigInt(bot.executed_quote_atomic);
+      const prevTotalFees = PrecisionMath.safeBigInt(bot.total_fees_atomic);
+      const prevWeightedNum = PrecisionMath.safeBigInt(bot.weighted_price_num_atomic);
+      const prevDailyQuote =
+        bot.daily_reset_day === currentUtcDay() ? PrecisionMath.safeBigInt(bot.daily_executed_quote_atomic) : 0n;
+      const prevSlippageSum = PrecisionMath.safeBigInt(bot.total_slippage_bps_sum);
 
-    const partialDelta = params.orderStatusAfter === 'PARTIALLY_FILLED' ? 1 : 0;
-    const filledDelta = params.orderStatusAfter === 'FILLED' ? 1 : 0;
+      const nextExecutedAtomic = prevExecutedAtomic + params.amountAtomic;
+      const nextRemainingAtomic = targetAtomic > nextExecutedAtomic ? targetAtomic - nextExecutedAtomic : 0n;
+      const nextExecutedQuote = prevExecutedQuote + params.quoteTotalAtomic;
+      const nextTotalFees = prevTotalFees + params.feeAtomic;
+      const nextWeightedNum = prevWeightedNum + params.priceAtomic * params.amountAtomic;
+      const nextDailyQuote = prevDailyQuote + params.quoteTotalAtomic;
+      const nextSlippageSum = prevSlippageSum + BigInt(Math.max(0, Math.trunc(params.slippageBps)));
 
-    this.dbMgr.runInTransaction(() => {
-      this.dbMgr.execute(
+      const partialDelta = params.orderStatusAfter === 'PARTIALLY_FILLED' ? 1 : 0;
+      const filledDelta = params.orderStatusAfter === 'FILLED' ? 1 : 0;
+
+      await this.dbMgr.execute(
         `INSERT INTO volume_bot_trades (
           id, trade_id, bot_id, order_id, pair_id, execution_mode, side,
           price_atomic, amount_atomic, quote_total_atomic, fee_atomic, fee_asset, slippage_bps, timestamp
@@ -1328,10 +1372,11 @@ export class VolumeExecutionV2Service {
           params.feeAsset,
           Math.max(0, Math.trunc(params.slippageBps)),
           params.timestamp,
-        ]
+        ],
+        'worker'
       );
 
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bots
          SET executed_qty_atomic = ?, remaining_qty_atomic = ?, executed_quote_atomic = ?,
              total_fees_atomic = ?, weighted_price_num_atomic = ?, daily_executed_quote_atomic = ?,
@@ -1353,22 +1398,23 @@ export class VolumeExecutionV2Service {
           params.timestamp,
           Date.now(),
           params.botId,
-        ]
+        ],
+        'worker'
       );
-    });
 
-    return true;
+      return true;
+    }, { lane: 'worker' });
   }
 
   // =========================================================================
   // STRATEGY SLICING, PRICE PROTECTION, RISK & BALANCE CHECKS
   // =========================================================================
 
-  private resolveReferencePriceAtomic(
+  private async resolveReferencePriceAtomic(
     pair: MarketPairConfig,
     config: VolumeBotConfig,
     nowMs: number
-  ): { ok: boolean; priceAtomic: bigint; reason: string; stale?: boolean } {
+  ): Promise<{ ok: boolean; priceAtomic: bigint; reason: string; stale?: boolean }> {
     const engine = this.engineManager.getEngine(pair.id);
     const depth = engine.getDepth(5);
     const bestBid = depth.bids[0]?.price || 0;
@@ -1382,12 +1428,13 @@ export class VolumeExecutionV2Service {
     } else if (bestAsk > 0) {
       bookMidAtomic = BigInt(bestAsk);
     } else {
-      const lastTrade = this.dbMgr.queryOne<{ price: number }>(
+      const lastTrade = await this.dbMgr.queryOne<{ price: number }>(
         'SELECT price FROM trades WHERE pair_id = ? ORDER BY timestamp DESC LIMIT 1',
-        [pair.id]
+        [pair.id],
+        'worker'
       );
-      if (lastTrade && lastTrade.price > 0) {
-        bookMidAtomic = BigInt(Math.trunc(lastTrade.price));
+      if (lastTrade && Number(lastTrade.price) > 0) {
+        bookMidAtomic = BigInt(Math.trunc(Number(lastTrade.price)));
       }
     }
 
@@ -1445,14 +1492,14 @@ export class VolumeExecutionV2Service {
     return { ok: false, priceAtomic: 0n, reason: 'NO_VALID_REFERENCE_PRICE' };
   }
 
-  private planStrategySlice(
+  private async planStrategySlice(
     row: VolumeBotRow,
     config: VolumeBotConfig,
     pair: MarketPairConfig,
     refPriceAtomic: bigint,
     openBotOrders: VolumeBotOrderRow[],
     nowMs: number
-  ): { ok: boolean; orderPriceAtomic: bigint; sliceQtyAtomic: bigint; reason: string; riskCode?: string } {
+  ): Promise<{ ok: boolean; orderPriceAtomic: bigint; sliceQtyAtomic: bigint; reason: string; riskCode?: string }> {
     const tickAtomic = PrecisionMath.parseDecimalToAtomic(config.tickSize, pair.quotePrecision);
     const lotAtomic = PrecisionMath.parseDecimalToAtomic(config.lotSize, pair.basePrecision);
     const minSliceAtomic = PrecisionMath.parseDecimalToAtomic(config.minSliceSize, pair.basePrecision);
@@ -1478,9 +1525,10 @@ export class VolumeExecutionV2Service {
       rawSliceAtomic = PrecisionMath.maxBigInt(minSliceAtomic, PrecisionMath.minBigInt(maxSliceAtomic, targetPerSlice));
     } else if (config.strategy === 'VWAP') {
       const lookbackMs = (config.vwapLookbackMinutes || 30) * 60000;
-      const recentMarketTrades = this.dbMgr.query<{ amount: number }>(
+      const recentMarketTrades = await this.dbMgr.query<{ amount: number }>(
         'SELECT amount FROM trades WHERE pair_id = ? AND timestamp >= ?',
-        [pair.id, nowMs - lookbackMs]
+        [pair.id, nowMs - lookbackMs],
+        'worker'
       );
       if (recentMarketTrades.length > 0) {
         let totalVolAtomic = 0n;
@@ -1671,7 +1719,7 @@ export class VolumeExecutionV2Service {
     return { ok: true, orderPriceAtomic, sliceQtyAtomic, reason: 'PLANNED' };
   }
 
-  private checkPreTradeRiskAndBalances(
+  private async checkPreTradeRiskAndBalances(
     row: VolumeBotRow,
     config: VolumeBotConfig,
     pair: MarketPairConfig,
@@ -1680,7 +1728,7 @@ export class VolumeExecutionV2Service {
     openBotOrders: VolumeBotOrderRow[],
     riskState: VolumeBotRiskState,
     nowMs: number
-  ): { ok: boolean; code: string; reason: string; hardLock?: boolean } {
+  ): Promise<{ ok: boolean; code: string; reason: string; hardLock?: boolean }> {
     const sliceNotionalAtomic = PrecisionMath.computeQuoteNotionalAtomic(orderPriceAtomic, sliceQtyAtomic, pair.basePrecision);
 
     // 1. Max Order Notional
@@ -1733,8 +1781,10 @@ export class VolumeExecutionV2Service {
     // 4. Ledger Balance & Inventory Cap Check
     riskState.lastRiskCheckAt = nowMs;
     if (row.execution_mode === 'LIVE') {
-      const baseBal = this.ledger.getBalance(row.account_id, pair.baseAsset);
-      const quoteBal = this.ledger.getBalance(row.account_id, pair.quoteAsset);
+      const [baseBal, quoteBal] = await Promise.all([
+        this.ledger.getBalance(row.account_id, pair.baseAsset),
+        this.ledger.getBalance(row.account_id, pair.quoteAsset),
+      ]);
 
       const availBase = BigInt(baseBal.available);
       const availQuote = BigInt(quoteBal.available);
@@ -1815,7 +1865,7 @@ export class VolumeExecutionV2Service {
   // =========================================================================
 
   public async recoverAll(): Promise<void> {
-    const bots = this.dbMgr.query<VolumeBotRow>('SELECT * FROM volume_bots');
+    const bots = await this.dbMgr.query<VolumeBotRow>('SELECT * FROM volume_bots', [], 'worker');
     const now = Date.now();
     for (const bot of bots) {
       try {
@@ -1831,19 +1881,16 @@ export class VolumeExecutionV2Service {
   }
 
   private async reconcileBotOrdersAndTrades(row: VolumeBotRow, pair: MarketPairConfig, nowMs: number): Promise<void> {
-    this.reconcileBotOrdersAndTradesSync(row, pair, nowMs);
-  }
-
-  private reconcileBotOrdersAndTradesSync(row: VolumeBotRow, pair: MarketPairConfig, nowMs: number): void {
     if (row.execution_mode !== 'LIVE') return;
 
-    const botOrders = this.dbMgr.query<VolumeBotOrderRow>(
+    const botOrders = await this.dbMgr.query<VolumeBotOrderRow>(
       "SELECT * FROM volume_bot_orders WHERE bot_id = ? AND execution_mode = 'LIVE' AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED')",
-      [row.id]
+      [row.id],
+      'worker'
     );
 
     for (const botOrd of botOrders) {
-      const dbOrd = this.dbMgr.queryOne<any>('SELECT * FROM orders WHERE id = ?', [botOrd.id]);
+      const dbOrd = await this.dbMgr.queryOne<any>('SELECT * FROM orders WHERE id = ?', [botOrd.id], 'worker');
       if (!dbOrd) continue;
 
       const mappedStatus =
@@ -1865,22 +1912,24 @@ export class VolumeExecutionV2Service {
         filledAtomic.toString() !== botOrd.filled_amount_atomic ||
         remainingAtomic.toString() !== botOrd.remaining_amount_atomic
       ) {
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           'UPDATE volume_bot_orders SET status = ?, filled_amount_atomic = ?, remaining_amount_atomic = ?, updated_at = ? WHERE id = ?',
-          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, botOrd.id]
+          [mappedStatus, filledAtomic.toString(), remainingAtomic.toString(), nowMs, botOrd.id],
+          'worker'
         );
       }
 
       // Sync any unrecorded trades from authoritative `trades` table without double counting
-      const engineTrades = this.dbMgr.query<any>(
+      const engineTrades = await this.dbMgr.query<any>(
         'SELECT * FROM trades WHERE taker_order_id = ? OR maker_order_id = ?',
-        [botOrd.id, botOrd.id]
+        [botOrd.id, botOrd.id],
+        'worker'
       );
       for (const t of engineTrades) {
         const isMaker = t.maker_order_id === botOrd.id;
         const fee = isMaker ? t.maker_fee : t.taker_fee;
         const feeAsset = botOrd.side === 'BUY' ? pair.baseAsset : pair.quoteAsset;
-        this.recordBotTradeAtomic({
+        await this.recordBotTradeAtomic({
           botId: row.id,
           tradeId: t.id,
           orderId: botOrd.id,
@@ -1893,7 +1942,7 @@ export class VolumeExecutionV2Service {
           feeAtomic: PrecisionMath.safeBigInt(fee),
           feeAsset,
           slippageBps: 0,
-          timestamp: t.timestamp,
+          timestamp: Number(t.timestamp),
           orderStatusAfter: mappedStatus,
         });
       }
@@ -1907,11 +1956,12 @@ export class VolumeExecutionV2Service {
     _riskState: VolumeBotRiskState,
     nowMs: number
   ): Promise<void> {
-    const expiredOrders = this.dbMgr.query<VolumeBotOrderRow>(
+    const expiredOrders = await this.dbMgr.query<VolumeBotOrderRow>(
       `SELECT * FROM volume_bot_orders
        WHERE bot_id = ? AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED')
        AND expires_at IS NOT NULL AND expires_at <= ?`,
-      [row.id, nowMs]
+      [row.id, nowMs],
+      'worker'
     );
 
     if (expiredOrders.length === 0) return;
@@ -1929,24 +1979,26 @@ export class VolumeExecutionV2Service {
         checkpoint.lastSliceRetryCount += 1;
       }
 
-      this.dbMgr.runInTransaction(() => {
-        this.dbMgr.execute(
+      await this.dbMgr.runInTransaction(async () => {
+        await this.dbMgr.execute(
           `UPDATE volume_bot_orders SET status = 'EXPIRED', retry_count = retry_count + 1, updated_at = ? WHERE id = ?`,
-          [nowMs, ord.id]
+          [nowMs, ord.id],
+          'worker'
         );
-        this.dbMgr.execute(
+        await this.dbMgr.execute(
           'UPDATE volume_bots SET expired_orders_count = expired_orders_count + 1, cancelled_orders_count = cancelled_orders_count + 1, updated_at = ? WHERE id = ?',
-          [nowMs, row.id]
+          [nowMs, row.id],
+          'worker'
         );
-      });
-      this.insertLog(row.id, row.execution_mode, 'WARN', 'ORDER_EXPIRED', `Order ${ord.id} timed out and expired`, {
+      }, { lane: 'worker' });
+      await this.insertLog(row.id, row.execution_mode, 'WARN', 'ORDER_EXPIRED', `Order ${ord.id} timed out and expired`, {
         orderId: ord.id,
         filledAtomic: ord.filled_amount_atomic,
         partialRetryCount: checkpoint.lastSliceRetryCount,
       });
     }
 
-    this.saveCheckpointAndRisk(row.id, checkpoint, _riskState, nowMs);
+    await this.saveCheckpointAndRisk(row.id, checkpoint, _riskState, nowMs);
   }
 
   /**
@@ -1954,7 +2006,7 @@ export class VolumeExecutionV2Service {
    * Never touches manual orders or other bots' orders on the same account.
    */
   public async cancelBotOwnedOpenOrders(row: VolumeBotRow, reason: string): Promise<number> {
-    const openOrders = this.getOpenBotOrders(row.id);
+    const openOrders = await this.getOpenBotOrders(row.id);
     if (openOrders.length === 0) return 0;
 
     let cancelled = 0;
@@ -1967,17 +2019,19 @@ export class VolumeExecutionV2Service {
           await engine.cancelOrder(ord.id, row.account_id);
         } catch {}
       }
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         `UPDATE volume_bot_orders SET status = 'CANCELLED', last_error = ?, updated_at = ? WHERE id = ? AND bot_id = ?`,
-        [reason, now, ord.id, row.id]
+        [reason, now, ord.id, row.id],
+        'worker'
       );
       cancelled += 1;
     }
 
     if (cancelled > 0) {
-      this.dbMgr.execute(
+      await this.dbMgr.execute(
         'UPDATE volume_bots SET cancelled_orders_count = cancelled_orders_count + ?, updated_at = ? WHERE id = ?',
-        [cancelled, now, row.id]
+        [cancelled, now, row.id],
+        'worker'
       );
     }
 
@@ -1988,11 +2042,12 @@ export class VolumeExecutionV2Service {
     await this.cancelBotOwnedOpenOrders(row, reason);
     riskState.riskLocked = true;
     riskState.riskLockReason = reason;
-    this.dbMgr.execute(
+    await this.dbMgr.execute(
       `UPDATE volume_bots SET status = 'RISK_LOCKED', enabled = 0, last_error = ?, risk_state_json = ?, updated_at = ? WHERE id = ?`,
-      [reason, JSON.stringify(riskState), nowMs, row.id]
+      [reason, JSON.stringify(riskState), nowMs, row.id],
+      'worker'
     );
-    this.insertLog(row.id, row.execution_mode, 'RISK', 'BOT_RISK_LOCKED', reason);
+    await this.insertLog(row.id, row.execution_mode, 'RISK', 'BOT_RISK_LOCKED', reason);
   }
 
   // =========================================================================
@@ -2044,16 +2099,17 @@ export class VolumeExecutionV2Service {
   // SERIALIZATION & HELPERS
   // =========================================================================
 
-  private getRowStrict(botId: string): VolumeBotRow {
-    const row = this.dbMgr.queryOne<VolumeBotRow>('SELECT * FROM volume_bots WHERE id = ?', [botId]);
+  private async getRowStrict(botId: string): Promise<VolumeBotRow> {
+    const row = await this.dbMgr.queryOne<VolumeBotRow>('SELECT * FROM volume_bots WHERE id = ?', [botId], 'worker');
     if (!row) throw new Error(`Volume bot "${botId}" not found`);
     return row;
   }
 
-  private getOpenBotOrders(botId: string): VolumeBotOrderRow[] {
+  private async getOpenBotOrders(botId: string): Promise<VolumeBotOrderRow[]> {
     return this.dbMgr.query<VolumeBotOrderRow>(
       `SELECT * FROM volume_bot_orders WHERE bot_id = ? AND status IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED') ORDER BY created_at ASC`,
-      [botId]
+      [botId],
+      'worker'
     );
   }
 
@@ -2077,26 +2133,27 @@ export class VolumeExecutionV2Service {
     }
   }
 
-  private saveCheckpointAndRisk(
+  private async saveCheckpointAndRisk(
     botId: string,
     checkpoint: VolumeBotCheckpoint,
     riskState: VolumeBotRiskState,
     nowMs: number
-  ): void {
-    this.dbMgr.execute(
+  ): Promise<void> {
+    await this.dbMgr.execute(
       'UPDATE volume_bots SET checkpoint_json = ?, risk_state_json = ?, updated_at = ? WHERE id = ?',
-      [JSON.stringify(checkpoint), JSON.stringify(riskState), nowMs, botId]
+      [JSON.stringify(checkpoint), JSON.stringify(riskState), nowMs, botId],
+      'worker'
     );
   }
 
-  private saveConfigVersionSnapshot(
+  private async saveConfigVersionSnapshot(
     botId: string,
     version: number,
     config: VolumeBotConfig,
     changedBy: string,
     reason: string
-  ): void {
-    this.dbMgr.execute(
+  ): Promise<void> {
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_config_versions (id, bot_id, config_version, config_json, changed_by, reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -2107,19 +2164,20 @@ export class VolumeExecutionV2Service {
         changedBy,
         reason,
         Date.now(),
-      ]
+      ],
+      'worker'
     );
   }
 
-  private insertLog(
+  private async insertLog(
     botId: string,
     executionMode: VolumeBotExecutionMode,
     level: VolumeBotLogRow['level'],
     eventType: string,
     message: string,
     details?: Record<string, any>
-  ): void {
-    this.dbMgr.execute(
+  ): Promise<void> {
+    await this.dbMgr.execute(
       `INSERT INTO volume_bot_logs (id, bot_id, execution_mode, level, event_type, message, details_json, timestamp)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -2131,7 +2189,8 @@ export class VolumeExecutionV2Service {
         message,
         details ? JSON.stringify(details) : null,
         Date.now(),
-      ]
+      ],
+      'worker'
     );
   }
 
@@ -2142,12 +2201,12 @@ export class VolumeExecutionV2Service {
     return config.minIntervalMs + Math.abs(offset);
   }
 
-  public toDTO(row: VolumeBotRow): VolumeBotDTO {
+  public async toDTO(row: VolumeBotRow): Promise<VolumeBotDTO> {
     const pair = this.getPairConfigStrict(row.pair_id);
     const config = this.parseConfig(row);
     const checkpoint = this.parseCheckpoint(row);
     const riskState = this.parseRiskState(row);
-    const openOrdersCount = this.getOpenBotOrders(row.id).length;
+    const openOrdersCount = (await this.getOpenBotOrders(row.id)).length;
     riskState.openOrdersCount = openOrdersCount;
 
     const targetAtomic = PrecisionMath.safeBigInt(row.target_qty_atomic);
@@ -2165,9 +2224,9 @@ export class VolumeExecutionV2Service {
         ? Number((PrecisionMath.minBigInt(targetAtomic, executedAtomic) * 10000n) / targetAtomic) / 100
         : 0;
 
+    const totalTrades = Number(row.total_trades_count || 0);
     const slippageSum = PrecisionMath.safeBigInt(row.total_slippage_bps_sum);
-    const avgSlippageBps =
-      row.total_trades_count > 0 ? Number(slippageSum / BigInt(row.total_trades_count)) : 0;
+    const avgSlippageBps = totalTrades > 0 ? Number(slippageSum / BigInt(totalTrades)) : 0;
 
     return {
       id: row.id,
@@ -2184,8 +2243,8 @@ export class VolumeExecutionV2Service {
       executionSide: row.execution_side,
       strategy: row.strategy,
       status: row.status,
-      enabled: Boolean(row.enabled),
-      configVersion: row.config_version,
+      enabled: Boolean(Number(row.enabled)),
+      configVersion: Number(row.config_version),
       config,
       metrics: {
         targetVolume: PrecisionMath.formatAtomicToDecimal(targetAtomic, pair.basePrecision, true),
@@ -2203,25 +2262,25 @@ export class VolumeExecutionV2Service {
         totalFeesAtomic: totalFeesAtomic.toString(),
         dailyExecutedQuote: PrecisionMath.formatAtomicToDecimal(dailyQuoteAtomic, pair.quotePrecision, true),
         dailyExecutedQuoteAtomic: dailyQuoteAtomic.toString(),
-        submittedOrdersCount: row.submitted_orders_count,
-        acceptedOrdersCount: row.accepted_orders_count,
-        partialFillsCount: row.partial_fills_count,
-        filledOrdersCount: row.filled_orders_count,
-        cancelledOrdersCount: row.cancelled_orders_count,
-        rejectedOrdersCount: row.rejected_orders_count,
-        expiredOrdersCount: row.expired_orders_count,
-        totalTradesCount: row.total_trades_count,
+        submittedOrdersCount: Number(row.submitted_orders_count || 0),
+        acceptedOrdersCount: Number(row.accepted_orders_count || 0),
+        partialFillsCount: Number(row.partial_fills_count || 0),
+        filledOrdersCount: Number(row.filled_orders_count || 0),
+        cancelledOrdersCount: Number(row.cancelled_orders_count || 0),
+        rejectedOrdersCount: Number(row.rejected_orders_count || 0),
+        expiredOrdersCount: Number(row.expired_orders_count || 0),
+        totalTradesCount: totalTrades,
         averageSlippageBps: avgSlippageBps,
         openOrdersCount,
       },
       riskState,
       checkpoint,
-      emergencyStopped: Boolean(row.emergency_stopped),
-      lastExecutionAt: row.last_execution_at,
+      emergencyStopped: Boolean(Number(row.emergency_stopped)),
+      lastExecutionAt: row.last_execution_at ? Number(row.last_execution_at) : null,
       lastError: row.last_error,
       migratedFromLegacyId: row.migrated_from_legacy_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
     };
   }
 }

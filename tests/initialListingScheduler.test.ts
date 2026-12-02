@@ -409,8 +409,8 @@ describe('Comprehensive Initial Listing Scheduler & Market Launch System', () =>
     expect(evalAtWithdrawalTime.updatedListing.withdrawal_status).toBe('OPEN');
   });
 
-  // Requirement 16: Backend SQLite ListingService integration
-  it('16. Backend ListingService supports atomic draft creation, review, and scheduling in SQLite', async () => {
+  // Requirement 16: Backend PostgreSQL ListingService integration
+  it('16. Backend ListingService supports atomic draft creation, review, and scheduling in PostgreSQL', async () => {
     const dbMgr = DatabaseManager.createIsolated(':memory:');
     await dbMgr.initialize();
     await runMigrations(dbMgr);
@@ -418,14 +418,14 @@ describe('Comprehensive Initial Listing Scheduler & Market Launch System', () =>
     const engineMgr = new EngineManager(dbMgr, ledger);
     const listingService = new ListingService(dbMgr, ledger, engineMgr);
 
-    const all = listingService.getAllListings();
+    const all = await listingService.getAllListings();
     expect(Array.isArray(all)).toBe(true);
 
-    const created = listingService.createMarketPairDraft({
+    const created = await listingService.createMarketPairDraft({
       symbol: 'TESTPAIR/IDR',
       baseAsset: 'TESTPAIR',
       quoteAsset: 'IDR',
-      name: 'Test Pair SQLite',
+      name: 'Test Pair PG',
       category: 'DEFI',
       initialPrice: 15000,
       makerFeeBps: 10,
@@ -438,14 +438,14 @@ describe('Comprehensive Initial Listing Scheduler & Market Launch System', () =>
     expect(created.status).toBe('DRAFT');
     expect(created.trading_status).toBe('CLOSED');
 
-    const reviewed = listingService.reviewListing(
+    const reviewed = await listingService.reviewListing(
       created.id,
       'submit',
       'usr_admin_01'
     );
     expect(reviewed.status).toBe('UNDER_REVIEW');
 
-    const approved = listingService.reviewListing(
+    const approved = await listingService.reviewListing(
       created.id,
       'approve',
       'usr_admin_01',
@@ -453,7 +453,7 @@ describe('Comprehensive Initial Listing Scheduler & Market Launch System', () =>
     );
     expect(approved.status).toBe('APPROVED');
 
-    const scheduled = listingService.scheduleListing(created.id, {
+    const scheduled = await listingService.scheduleListing(created.id, {
       scheduledListingAt: Date.now() + 100000,
       mmFundingOpensAt: Date.now() + 20000,
       mmSetupOpensAt: Date.now() + 40000,
