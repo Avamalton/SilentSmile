@@ -1,0 +1,254 @@
+# SilentSmile Exchange — Phase 1 Single-ECS Isolated Process Topology
+# Runs all services on ONE ECS server with strict process, event-loop, CPU, and memory boundaries.
+# Usage: docker compose -f docker-compose.ecs.yml up -d --build
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: silentsmile-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/ncue.fun.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    depends_on:
+      exchange-api:
+        condition: service_healthy
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+
+  exchange-api:
+    build: .
+    container_name: silentsmile-exchange-api
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SERVICE_ROLE: exchange-api
+      APP_URL: ${APP_URL:-https://ncue.fun}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
+      TRADING_ENGINE_URL: http://trading-engine:3001
+      MARKET_DATA_WORKER_URL: http://market-data-worker:3002
+      REDIS_URL: redis://redis:6379
+      NODE_OPTIONS: "--max-old-space-size=512"
+    depends_on:
+      trading-engine:
+        condition: service_healthy
+      market-data-worker:
+        condition: service_healthy
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 640M
+
+  trading-engine:
+    build: .
+    container_name: silentsmile-trading-engine
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      TRADING_ENGINE_PORT: "3001"
+      SERVICE_ROLE: trading-engine
+      APP_URL: ${APP_URL:-https://ncue.fun}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
+      MARKET_DATA_WORKER_URL: http://market-data-worker:3002
+      MAX_BOT_QUEUE_DEPTH: ${MAX_BOT_QUEUE_DEPTH:-500}
+      BOT_JOB_LEASE_MS: ${BOT_JOB_LEASE_MS:-15000}
+      REDIS_URL: redis://redis:6379
+      NODE_OPTIONS: "--max-old-space-size=768"
+    volumes:
+      - silentsmile_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 896M
+
+  bot-worker:
+    build: .
+    container_name: silentsmile-bot-worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      PORT: "3003"
+      BOT_WORKER_PORT: "3003"
+      SERVICE_ROLE: bot-worker
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
+      TRADING_ENGINE_URL: http://trading-engine:3001
+      MARKET_DATA_WORKER_URL: http://market-data-worker:3002
+      BOT_WORKER_CONCURRENCY: ${BOT_WORKER_CONCURRENCY:-4}
+      BOT_POLL_INTERVAL_MS: ${BOT_POLL_INTERVAL_MS:-500}
+      BOT_JOB_LEASE_MS: ${BOT_JOB_LEASE_MS:-15000}
+      REDIS_URL: redis://redis:6379
+      NODE_OPTIONS: "--max-old-space-size=384"
+    depends_on:
+      trading-engine:
+        condition: service_healthy
+      market-data-worker:
+        condition: service_healthy
+    expose:
+      - "3003"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3003/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          # Strictly capped so heavy bot calculations NEVER starve exchange-api, trading-engine, or DB
+          cpus: "0.50"
+          memory: 512M
+
+  market-data-worker:
+    build: .
+    container_name: silentsmile-market-data-worker
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      NODE_ENV: production
+      PORT: "3002"
+      MARKET_DATA_PORT: "3002"
+      SERVICE_ROLE: market-data-worker
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
+      TRADING_ENGINE_URL: http://trading-engine:3001
+      NODE_OPTIONS: "--max-old-space-size=256"
+    expose:
+      - "3002"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3002/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+          memory: 384M
+
+  maintenance-worker:
+    build: .
+    container_name: silentsmile-maintenance-worker
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      NODE_ENV: production
+      PORT: "3004"
+      MAINTENANCE_PORT: "3004"
+      SERVICE_ROLE: maintenance-worker
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
+      TRADING_ENGINE_URL: http://trading-engine:3001
+      MAINTENANCE_INTERVAL_MS: ${MAINTENANCE_INTERVAL_MS:-5000}
+      NODE_OPTIONS: "--max-old-space-size=256"
+    depends_on:
+      trading-engine:
+        condition: service_healthy
+    expose:
+      - "3004"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3004/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 320M
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: silentsmile-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-silentsmile}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-silentsmile_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-silentsmile}
+    volumes:
+      - silentsmile_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-silentsmile}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768M
+
+  redis:
+    image: redis:7-alpine
+    container_name: silentsmile-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - silentsmile_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - silentsmile_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+
+networks:
+  silentsmile_internal:
+    driver: bridge
+
+volumes:
+  silentsmile_data:
+  silentsmile_pg:
+  silentsmile_redis:

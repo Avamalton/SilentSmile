@@ -1,10 +1,16 @@
 // src/server/app.ts
 import "dotenv/config";
+
+// src/server/processes/exchangeApi.ts
+import "dotenv/config";
 import express from "express";
 import http from "node:http";
 import path2 from "node:path";
+import fs2 from "node:fs";
+import crypto13 from "node:crypto";
+import { fork } from "node:child_process";
 import cookieParser from "cookie-parser";
-import { WebSocketServer, WebSocket as WebSocket2 } from "ws";
+import { WebSocketServer, WebSocket as WebSocket3 } from "ws";
 
 // src/server/db/database.ts
 import initSqlJs from "sql.js";
@@ -660,6 +666,65 @@ CREATE INDEX IF NOT EXISTS idx_vol_bot_trades_bot ON volume_bot_trades(bot_id, t
 CREATE INDEX IF NOT EXISTS idx_vol_bot_logs_bot ON volume_bot_logs(bot_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_vol_bot_sim_bot ON volume_bot_sim_events(bot_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_vol_bot_cfg_hist ON volume_bot_config_versions(bot_id, config_version);
+
+-- 12. PHASE 1 WORKLOAD ISOLATION: DURABLE BOT JOB QUEUE, WORKER HEARTBEATS & TRANSACTIONAL OUTBOX
+CREATE TABLE IF NOT EXISTS bot_jobs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    bot_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    environment TEXT NOT NULL DEFAULT 'DEMO',
+    idempotency_key TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    priority INTEGER NOT NULL DEFAULT 100,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    next_run_at INTEGER NOT NULL,
+    worker_id TEXT,
+    locked_until INTEGER,
+    started_at INTEGER,
+    finished_at INTEGER,
+    failure_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT PRIMARY KEY,
+    service_role TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'HEALTHY',
+    cpu_pct REAL NOT NULL DEFAULT 0,
+    event_loop_lag_ms REAL NOT NULL DEFAULT 0,
+    event_loop_lag_p99_ms REAL NOT NULL DEFAULT 0,
+    memory_rss_mb REAL NOT NULL DEFAULT 0,
+    heap_used_mb REAL NOT NULL DEFAULT 0,
+    active_jobs INTEGER NOT NULL DEFAULT 0,
+    concurrency_limit INTEGER NOT NULL DEFAULT 1,
+    last_heartbeat_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    meta_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id TEXT PRIMARY KEY,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    published_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_jobs_claim ON bot_jobs(status, next_run_at, locked_until);
+CREATE INDEX IF NOT EXISTS idx_bot_jobs_bot ON bot_jobs(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_role ON worker_heartbeats(service_role, last_heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at);
 `;
 async function runMigrations(dbMgr) {
   const db = dbMgr.getDb();
@@ -3589,32 +3654,633 @@ var ComplianceService = class {
   }
 };
 
+// src/server/isolation/eventLoopMonitor.ts
+import { monitorEventLoopDelay } from "node:perf_hooks";
+var EventLoopMonitor = class {
+  constructor(resolutionMs = 20) {
+    this.startedAt = Date.now();
+    this.lastCpuUsage = process.cpuUsage();
+    this.lastSampleAt = Date.now();
+    this.lastCpuPct = 0;
+    this.histogram = monitorEventLoopDelay({ resolution: resolutionMs });
+    this.histogram.enable();
+  }
+  sample() {
+    const now = Date.now();
+    const elapsedMs = Math.max(1, now - this.lastSampleAt);
+    if (elapsedMs >= 250) {
+      const diff = process.cpuUsage(this.lastCpuUsage);
+      const totalCpuMicros = diff.user + diff.system;
+      const pct = totalCpuMicros / (elapsedMs * 1e3) * 100;
+      this.lastCpuPct = Number(Math.max(0, Math.min(100, pct)).toFixed(2));
+      this.lastCpuUsage = process.cpuUsage();
+      this.lastSampleAt = now;
+    }
+    const nsToMs = (ns) => {
+      if (!Number.isFinite(ns) || ns <= 0) return 0;
+      return Number((ns / 1e6).toFixed(2));
+    };
+    const mem = process.memoryUsage();
+    const meanMs = nsToMs(this.histogram.mean);
+    const p99Ms = nsToMs(this.histogram.percentile(99));
+    const maxMs = nsToMs(this.histogram.max);
+    return {
+      cpuPct: this.lastCpuPct,
+      eventLoopLagMeanMs: meanMs,
+      eventLoopLagP99Ms: p99Ms,
+      eventLoopLagMaxMs: maxMs,
+      memoryRssMb: Math.round(mem.rss / 1024 / 1024),
+      heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
+      heapTotalMb: Math.round(mem.heapTotal / 1024 / 1024),
+      uptimeSeconds: Math.floor((now - this.startedAt) / 1e3)
+    };
+  }
+  reset() {
+    this.histogram.reset();
+  }
+  stop() {
+    this.histogram.disable();
+  }
+};
+
+// src/server/isolation/botJobQueueService.ts
+import crypto9 from "node:crypto";
+var QueueBackpressureError = class extends Error {
+  constructor(queueDepth, maxQueueDepth) {
+    super(`Bot job queue saturated (${queueDepth}/${maxQueueDepth}); backpressure active`);
+    this.name = "QueueBackpressureError";
+    this.queueDepth = queueDepth;
+    this.maxQueueDepth = maxQueueDepth;
+  }
+};
+var BotJobQueueService = class {
+  constructor(dbMgr, options = {}) {
+    this.dbMgr = dbMgr;
+    this.maxQueueDepth = Math.max(
+      1,
+      options.maxQueueDepth ?? Number(process.env.MAX_BOT_QUEUE_DEPTH || 500)
+    );
+    this.defaultLeaseMs = Math.max(
+      100,
+      options.defaultLeaseMs ?? Number(process.env.BOT_JOB_LEASE_MS || 15e3)
+    );
+    this.baseRetryDelayMs = Math.max(
+      50,
+      options.baseRetryDelayMs ?? Number(process.env.BOT_JOB_RETRY_DELAY_MS || 1e3)
+    );
+  }
+  enqueueJob(input, nowMs = Date.now()) {
+    const existing = this.dbMgr.queryOne(
+      "SELECT * FROM bot_jobs WHERE idempotency_key = ?",
+      [input.idempotencyKey]
+    );
+    if (existing) {
+      return { job: existing, deduplicated: true };
+    }
+    const activeRow = this.dbMgr.queryOne(
+      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status IN ('PENDING', 'CLAIMED', 'RUNNING')"
+    );
+    const activeDepth = activeRow?.cnt || 0;
+    if (activeDepth >= this.maxQueueDepth) {
+      throw new QueueBackpressureError(activeDepth, this.maxQueueDepth);
+    }
+    const id = `bjob_${crypto9.randomBytes(8).toString("hex")}`;
+    const maxRetries = Math.max(0, input.maxRetries ?? 3);
+    const nextRunAt = input.runAtMs ?? nowMs;
+    this.dbMgr.execute(
+      `INSERT INTO bot_jobs (
+        id, bot_id, bot_type, user_id, environment, idempotency_key,
+        status, priority, payload_json, retry_count, max_retries,
+        next_run_at, worker_id, locked_until, started_at, finished_at,
+        failure_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+      [
+        id,
+        input.botId,
+        input.botType,
+        input.userId,
+        (input.environment || "DEMO").toUpperCase(),
+        input.idempotencyKey,
+        input.priority ?? 100,
+        JSON.stringify(input.payload || {}),
+        maxRetries,
+        nextRunAt,
+        nowMs,
+        nowMs
+      ]
+    );
+    const created = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [id]);
+    if (!created) {
+      throw new Error("Failed to persist bot job");
+    }
+    return { job: created, deduplicated: false };
+  }
+  claimNextJobs(workerId, limit = 1, leaseMs = this.defaultLeaseMs, botTypes, nowMs = Date.now()) {
+    const safeLimit = Math.max(1, Math.min(50, limit));
+    const lockUntil = nowMs + Math.max(100, leaseMs);
+    return this.dbMgr.runInTransaction(() => {
+      let sql = `
+        SELECT * FROM bot_jobs
+        WHERE status = 'PENDING'
+          AND next_run_at <= ?
+      `;
+      const params = [nowMs];
+      if (botTypes && botTypes.length > 0) {
+        const placeholders = botTypes.map(() => "?").join(",");
+        sql += ` AND bot_type IN (${placeholders})`;
+        params.push(...botTypes);
+      }
+      sql += ` ORDER BY priority ASC, next_run_at ASC, created_at ASC LIMIT ?`;
+      params.push(safeLimit);
+      const candidates = this.dbMgr.query(sql, params);
+      const claimed = [];
+      for (const job of candidates) {
+        this.dbMgr.execute(
+          `UPDATE bot_jobs
+           SET status = 'CLAIMED',
+               worker_id = ?,
+               locked_until = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'PENDING'`,
+          [workerId, lockUntil, nowMs, job.id]
+        );
+        const refreshed = this.dbMgr.queryOne(
+          "SELECT * FROM bot_jobs WHERE id = ? AND worker_id = ? AND status = 'CLAIMED'",
+          [job.id, workerId]
+        );
+        if (refreshed) {
+          claimed.push(refreshed);
+        }
+      }
+      return claimed;
+    });
+  }
+  markRunning(jobId, workerId, leaseMs = this.defaultLeaseMs, nowMs = Date.now()) {
+    const lockUntil = nowMs + Math.max(100, leaseMs);
+    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    if (!current || current.worker_id !== workerId || !["CLAIMED", "RUNNING"].includes(current.status)) {
+      return false;
+    }
+    this.dbMgr.execute(
+      `UPDATE bot_jobs
+       SET status = 'RUNNING',
+           locked_until = ?,
+           started_at = COALESCE(started_at, ?),
+           updated_at = ?
+       WHERE id = ? AND worker_id = ?`,
+      [lockUntil, nowMs, nowMs, jobId, workerId]
+    );
+    return true;
+  }
+  extendLease(jobId, workerId, extendMs = this.defaultLeaseMs, nowMs = Date.now()) {
+    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    if (!current || current.worker_id !== workerId || !["CLAIMED", "RUNNING"].includes(current.status)) {
+      return false;
+    }
+    const newLock = nowMs + Math.max(100, extendMs);
+    this.dbMgr.execute(
+      "UPDATE bot_jobs SET locked_until = ?, updated_at = ? WHERE id = ? AND worker_id = ?",
+      [newLock, nowMs, jobId, workerId]
+    );
+    return true;
+  }
+  completeJob(jobId, workerId, nowMs = Date.now()) {
+    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    if (!current || current.worker_id !== workerId) {
+      return current;
+    }
+    this.dbMgr.execute(
+      `UPDATE bot_jobs
+       SET status = 'COMPLETED',
+           locked_until = NULL,
+           finished_at = ?,
+           failure_reason = NULL,
+           updated_at = ?
+       WHERE id = ? AND worker_id = ?`,
+      [nowMs, nowMs, jobId, workerId]
+    );
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  }
+  failJob(jobId, workerId, reason, retryDelayMs = this.baseRetryDelayMs, nowMs = Date.now()) {
+    const current = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    if (!current || current.worker_id !== workerId) {
+      return current;
+    }
+    const nextRetry = current.retry_count + 1;
+    const exhausted = nextRetry > current.max_retries;
+    if (exhausted) {
+      this.dbMgr.execute(
+        `UPDATE bot_jobs
+         SET status = 'DEAD_LETTER',
+             retry_count = ?,
+             locked_until = NULL,
+             finished_at = ?,
+             failure_reason = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [nextRetry, nowMs, reason, nowMs, jobId]
+      );
+    } else {
+      const backoffMs = Math.min(6e4, Math.max(50, retryDelayMs) * Math.pow(2, nextRetry - 1));
+      this.dbMgr.execute(
+        `UPDATE bot_jobs
+         SET status = 'PENDING',
+             retry_count = ?,
+             next_run_at = ?,
+             worker_id = NULL,
+             locked_until = NULL,
+             failure_reason = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [nextRetry, nowMs + backoffMs, reason, nowMs, jobId]
+      );
+    }
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  }
+  /**
+   * Called during graceful SIGTERM/SIGINT shutdown if any claimed jobs remain unfinished
+   * so they return to PENDING immediately rather than waiting for lease expiration.
+   */
+  releaseWorkerJobs(workerId, nowMs = Date.now()) {
+    const held = this.dbMgr.query(
+      "SELECT id FROM bot_jobs WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')",
+      [workerId]
+    );
+    if (held.length === 0) return 0;
+    this.dbMgr.execute(
+      `UPDATE bot_jobs
+       SET status = 'PENDING',
+           worker_id = NULL,
+           locked_until = NULL,
+           next_run_at = ?,
+           updated_at = ?
+       WHERE worker_id = ? AND status IN ('CLAIMED', 'RUNNING')`,
+      [nowMs, nowMs, workerId]
+    );
+    return held.length;
+  }
+  /**
+   * Reclaims jobs whose holding worker crashed or stalled past `locked_until`.
+   * Re-queues up to `max_retries`, then transitions to `DEAD_LETTER`.
+   */
+  reclaimStaleJobs(nowMs = Date.now()) {
+    return this.dbMgr.runInTransaction(() => {
+      const stale = this.dbMgr.query(
+        `SELECT * FROM bot_jobs
+         WHERE status IN ('CLAIMED', 'RUNNING')
+           AND locked_until IS NOT NULL
+           AND locked_until <= ?`,
+        [nowMs]
+      );
+      let requeued = 0;
+      let deadLettered = 0;
+      for (const job of stale) {
+        const nextRetry = job.retry_count + 1;
+        if (nextRetry > job.max_retries) {
+          this.dbMgr.execute(
+            `UPDATE bot_jobs
+             SET status = 'DEAD_LETTER',
+                 retry_count = ?,
+                 worker_id = NULL,
+                 locked_until = NULL,
+                 finished_at = ?,
+                 failure_reason = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [nextRetry, nowMs, "LEASE_EXPIRED_MAX_RETRIES_EXCEEDED", nowMs, job.id]
+          );
+          deadLettered += 1;
+        } else {
+          this.dbMgr.execute(
+            `UPDATE bot_jobs
+             SET status = 'PENDING',
+                 retry_count = ?,
+                 worker_id = NULL,
+                 locked_until = NULL,
+                 next_run_at = ?,
+                 failure_reason = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [nextRetry, nowMs, "LEASE_EXPIRED_STALE_WORKER", nowMs, job.id]
+          );
+          requeued += 1;
+        }
+      }
+      return { requeued, deadLettered };
+    });
+  }
+  getJobById(jobId) {
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  }
+  getJobByIdempotencyKey(key) {
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE idempotency_key = ?", [key]);
+  }
+  listDeadLetterJobs(limit = 100) {
+    return this.dbMgr.query(
+      "SELECT * FROM bot_jobs WHERE status = 'DEAD_LETTER' ORDER BY updated_at DESC LIMIT ?",
+      [Math.max(1, Math.min(500, limit))]
+    );
+  }
+  requeueDeadLetterJob(jobId, nowMs = Date.now()) {
+    const existing = this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+    if (!existing || existing.status !== "DEAD_LETTER") {
+      return null;
+    }
+    this.dbMgr.execute(
+      `UPDATE bot_jobs
+       SET status = 'PENDING',
+           retry_count = 0,
+           worker_id = NULL,
+           locked_until = NULL,
+           next_run_at = ?,
+           finished_at = NULL,
+           failure_reason = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+      [nowMs, nowMs, jobId]
+    );
+    return this.dbMgr.queryOne("SELECT * FROM bot_jobs WHERE id = ?", [jobId]);
+  }
+  pruneCompletedJobs(olderThanMs = 24 * 60 * 60 * 1e3, nowMs = Date.now()) {
+    const cutoff = nowMs - Math.max(6e4, olderThanMs);
+    const toDelete = this.dbMgr.queryOne(
+      "SELECT COUNT(*) as cnt FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
+      [cutoff]
+    );
+    const count = toDelete?.cnt || 0;
+    if (count > 0) {
+      this.dbMgr.execute(
+        "DELETE FROM bot_jobs WHERE status = 'COMPLETED' AND finished_at IS NOT NULL AND finished_at < ?",
+        [cutoff]
+      );
+    }
+    return count;
+  }
+  getQueueStats(nowMs = Date.now()) {
+    const rows = this.dbMgr.query(
+      "SELECT status, COUNT(*) as cnt FROM bot_jobs GROUP BY status"
+    );
+    const map = {};
+    for (const r of rows) {
+      map[r.status] = Number(r.cnt || 0);
+    }
+    const pending = map.PENDING || 0;
+    const claimed = map.CLAIMED || 0;
+    const running = map.RUNNING || 0;
+    const completed = map.COMPLETED || 0;
+    const failed = map.FAILED || 0;
+    const deadLetter = map.DEAD_LETTER || 0;
+    const activeDepth = pending + claimed + running;
+    const oldest = this.dbMgr.queryOne(
+      "SELECT MIN(created_at) as min_ts FROM bot_jobs WHERE status = 'PENDING'"
+    );
+    const oldestPendingAgeMs = oldest?.min_ts ? Math.max(0, nowMs - Number(oldest.min_ts)) : 0;
+    return {
+      pending,
+      claimed,
+      running,
+      completed,
+      failed,
+      deadLetter,
+      activeDepth,
+      maxQueueDepth: this.maxQueueDepth,
+      utilizationPct: Number((activeDepth / this.maxQueueDepth * 100).toFixed(2)),
+      oldestPendingAgeMs
+    };
+  }
+};
+
+// src/server/isolation/workerHeartbeatService.ts
+import os from "node:os";
+var WorkerHeartbeatService = class {
+  constructor(dbMgr, staleThresholdMs = 15e3) {
+    this.dbMgr = dbMgr;
+    this.staleThresholdMs = staleThresholdMs;
+  }
+  upsertHeartbeat(input) {
+    const now = input.nowMs ?? Date.now();
+    this.dbMgr.execute(
+      `INSERT OR REPLACE INTO worker_heartbeats (
+        worker_id, service_role, pid, hostname, status,
+        cpu_pct, event_loop_lag_ms, event_loop_lag_p99_ms,
+        memory_rss_mb, heap_used_mb, active_jobs, concurrency_limit,
+        last_heartbeat_at, started_at, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.workerId,
+        input.serviceRole,
+        input.pid ?? process.pid,
+        input.hostname ?? os.hostname(),
+        input.status,
+        input.cpuPct,
+        input.eventLoopLagMs,
+        input.eventLoopLagP99Ms,
+        input.memoryRssMb,
+        input.heapUsedMb,
+        input.activeJobs,
+        input.concurrencyLimit,
+        now,
+        input.startedAt,
+        input.meta ? JSON.stringify(input.meta) : null
+      ]
+    );
+  }
+  markStopped(workerId, nowMs = Date.now()) {
+    this.dbMgr.execute(
+      `UPDATE worker_heartbeats SET status = 'STOPPED', active_jobs = 0, last_heartbeat_at = ? WHERE worker_id = ?`,
+      [nowMs, workerId]
+    );
+  }
+  listHeartbeats(nowMs = Date.now()) {
+    const rows = this.dbMgr.query(
+      "SELECT * FROM worker_heartbeats ORDER BY service_role ASC, last_heartbeat_at DESC"
+    );
+    return rows.map((row) => {
+      const ageMs = Math.max(0, nowMs - Number(row.last_heartbeat_at || 0));
+      let parsedMeta = {};
+      if (row.meta_json) {
+        try {
+          parsedMeta = JSON.parse(row.meta_json);
+        } catch {
+        }
+      }
+      return {
+        ...row,
+        ageMs,
+        isStale: row.status !== "STOPPED" && ageMs > this.staleThresholdMs,
+        meta: parsedMeta
+      };
+    });
+  }
+  pruneStoppedHeartbeats(olderThanMs = 36e5, nowMs = Date.now()) {
+    const cutoff = nowMs - Math.max(6e4, olderThanMs);
+    const cntRow = this.dbMgr.queryOne(
+      "SELECT COUNT(*) as cnt FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
+      [cutoff]
+    );
+    const count = cntRow?.cnt || 0;
+    if (count > 0) {
+      this.dbMgr.execute(
+        "DELETE FROM worker_heartbeats WHERE status = 'STOPPED' AND last_heartbeat_at < ?",
+        [cutoff]
+      );
+    }
+    return count;
+  }
+};
+
+// src/server/isolation/outboxService.ts
+import crypto10 from "node:crypto";
+var OutboxService = class {
+  constructor(dbMgr, maxRetries = 5) {
+    this.dbMgr = dbMgr;
+    this.maxRetries = maxRetries;
+  }
+  enqueue(params) {
+    const id = `obx_${crypto10.randomBytes(8).toString("hex")}`;
+    const now = params.nowMs ?? Date.now();
+    const payloadJson = JSON.stringify(params.payload ?? {});
+    this.dbMgr.execute(
+      `INSERT INTO outbox_events (
+        id, aggregate_type, aggregate_id, event_type, topic, payload_json,
+        status, retry_count, created_at, published_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, NULL)`,
+      [id, params.aggregateType, params.aggregateId, params.eventType, params.topic, payloadJson, now]
+    );
+    const row = this.dbMgr.queryOne("SELECT * FROM outbox_events WHERE id = ?", [id]);
+    if (!row) throw new Error("Failed to insert outbox event");
+    return row;
+  }
+  fetchPending(limit = 50) {
+    return this.dbMgr.query(
+      "SELECT * FROM outbox_events WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?",
+      [Math.max(1, Math.min(500, limit))]
+    );
+  }
+  markPublished(eventId, nowMs = Date.now()) {
+    this.dbMgr.execute(
+      `UPDATE outbox_events SET status = 'PUBLISHED', published_at = ? WHERE id = ?`,
+      [nowMs, eventId]
+    );
+  }
+  markRetryOrDeadLetter(eventId) {
+    const row = this.dbMgr.queryOne("SELECT * FROM outbox_events WHERE id = ?", [eventId]);
+    if (!row) return;
+    const nextRetry = row.retry_count + 1;
+    if (nextRetry >= this.maxRetries) {
+      this.dbMgr.execute(
+        `UPDATE outbox_events SET status = 'DEAD_LETTER', retry_count = ? WHERE id = ?`,
+        [nextRetry, eventId]
+      );
+    } else {
+      this.dbMgr.execute(
+        `UPDATE outbox_events SET retry_count = ? WHERE id = ?`,
+        [nextRetry, eventId]
+      );
+    }
+  }
+  prunePublished(olderThanMs = 6 * 36e5, nowMs = Date.now()) {
+    const cutoff = nowMs - Math.max(6e4, olderThanMs);
+    const cntRow = this.dbMgr.queryOne(
+      "SELECT COUNT(*) as cnt FROM outbox_events WHERE status = 'PUBLISHED' AND published_at IS NOT NULL AND published_at < ?",
+      [cutoff]
+    );
+    const count = cntRow?.cnt || 0;
+    if (count > 0) {
+      this.dbMgr.execute(
+        "DELETE FROM outbox_events WHERE status = 'PUBLISHED' AND published_at IS NOT NULL AND published_at < ?",
+        [cutoff]
+      );
+    }
+    return count;
+  }
+  getStats() {
+    const rows = this.dbMgr.query(
+      "SELECT status, COUNT(*) as cnt FROM outbox_events GROUP BY status"
+    );
+    const m = {};
+    for (const r of rows) m[r.status] = Number(r.cnt || 0);
+    return {
+      pending: m.PENDING || 0,
+      published: m.PUBLISHED || 0,
+      deadLetter: m.DEAD_LETTER || 0
+    };
+  }
+};
+
 // src/server/observability/metrics.ts
 var MetricsCollector = class _MetricsCollector {
   static {
     this.startTime = Date.now();
   }
-  constructor(dbMgr) {
+  constructor(dbMgr, serviceRole = process.env.SERVICE_ROLE || "exchange-api") {
     this.dbMgr = dbMgr;
+    this.serviceRole = serviceRole;
+    this.eventLoopMonitor = new EventLoopMonitor(20);
+    this.jobQueue = new BotJobQueueService(dbMgr);
+    this.heartbeatService = new WorkerHeartbeatService(dbMgr);
+    this.outboxService = new OutboxService(dbMgr);
+  }
+  getTelemetrySnapshot() {
+    return this.eventLoopMonitor.sample();
   }
   getHealth() {
-    const memory = process.memoryUsage();
+    const telemetry = this.eventLoopMonitor.sample();
     let dbStatus = "healthy";
     try {
       this.dbMgr.queryOne("SELECT 1");
     } catch {
       dbStatus = "unhealthy";
     }
+    let workersSummary = {};
+    let queueStats = {};
+    let outboxStats = {};
+    try {
+      const heartbeats = this.heartbeatService.listHeartbeats();
+      const activeWorkers = heartbeats.filter((w) => w.status !== "STOPPED" && !w.isStale).length;
+      const staleWorkers = heartbeats.filter((w) => w.isStale).length;
+      workersSummary = {
+        totalRegistered: heartbeats.length,
+        activeWorkers,
+        staleWorkers,
+        roles: heartbeats.map((w) => ({
+          workerId: w.worker_id,
+          role: w.service_role,
+          status: w.isStale ? "STALE" : w.status,
+          pid: w.pid,
+          cpuPct: w.cpu_pct,
+          eventLoopLagMs: w.event_loop_lag_ms,
+          memoryRssMb: w.memory_rss_mb,
+          activeJobs: w.active_jobs,
+          concurrencyLimit: w.concurrency_limit,
+          ageMs: w.ageMs
+        }))
+      };
+      queueStats = this.jobQueue.getQueueStats();
+      outboxStats = this.outboxService.getStats();
+    } catch {
+    }
     return {
       status: dbStatus === "healthy" ? "UP" : "DOWN",
+      serviceRole: this.serviceRole,
+      pid: process.pid,
       uptimeSeconds: Math.floor((Date.now() - _MetricsCollector.startTime) / 1e3),
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       database: dbStatus,
+      cpuPct: telemetry.cpuPct,
+      eventLoop: {
+        lagMeanMs: telemetry.eventLoopLagMeanMs,
+        lagP99Ms: telemetry.eventLoopLagP99Ms,
+        lagMaxMs: telemetry.eventLoopLagMaxMs
+      },
       memory: {
-        rssMb: Math.round(memory.rss / 1024 / 1024),
-        heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
-        heapTotalMb: Math.round(memory.heapTotal / 1024 / 1024)
-      }
+        rssMb: telemetry.memoryRssMb,
+        heapUsedMb: telemetry.heapUsedMb,
+        heapTotalMb: telemetry.heapTotalMb
+      },
+      botQueue: queueStats,
+      outbox: outboxStats,
+      workers: workersSummary
     };
   }
   /**
@@ -3623,9 +4289,22 @@ var MetricsCollector = class _MetricsCollector {
   getPrometheusMetrics() {
     const lines = [];
     const uptime = Math.floor((Date.now() - _MetricsCollector.startTime) / 1e3);
+    const telemetry = this.eventLoopMonitor.sample();
     lines.push("# HELP process_uptime_seconds The process uptime in seconds.");
     lines.push("# TYPE process_uptime_seconds gauge");
     lines.push(`process_uptime_seconds ${uptime}`);
+    lines.push("# HELP nodejs_eventloop_lag_mean_ms Mean Node.js event loop delay in milliseconds.");
+    lines.push("# TYPE nodejs_eventloop_lag_mean_ms gauge");
+    lines.push(`nodejs_eventloop_lag_mean_ms ${telemetry.eventLoopLagMeanMs}`);
+    lines.push("# HELP nodejs_eventloop_lag_p99_ms 99th percentile Node.js event loop delay in milliseconds.");
+    lines.push("# TYPE nodejs_eventloop_lag_p99_ms gauge");
+    lines.push(`nodejs_eventloop_lag_p99_ms ${telemetry.eventLoopLagP99Ms}`);
+    lines.push("# HELP process_cpu_usage_pct Approximate CPU usage percentage for this process.");
+    lines.push("# TYPE process_cpu_usage_pct gauge");
+    lines.push(`process_cpu_usage_pct ${telemetry.cpuPct}`);
+    lines.push("# HELP process_memory_rss_mb Resident set size memory in MB.");
+    lines.push("# TYPE process_memory_rss_mb gauge");
+    lines.push(`process_memory_rss_mb ${telemetry.memoryRssMb}`);
     const ordersCount = this.dbMgr.queryOne("SELECT COUNT(*) as count FROM orders");
     lines.push("# HELP exchange_orders_total Total number of orders placed.");
     lines.push("# TYPE exchange_orders_total counter");
@@ -3652,6 +4331,34 @@ var MetricsCollector = class _MetricsCollector {
     lines.push("# HELP exchange_active_sessions Currently active user sessions.");
     lines.push("# TYPE exchange_active_sessions gauge");
     lines.push(`exchange_active_sessions ${sessionsCount?.count || 0}`);
+    try {
+      const q = this.jobQueue.getQueueStats(now);
+      lines.push("# HELP bot_queue_active_depth Number of PENDING + CLAIMED + RUNNING bot jobs.");
+      lines.push("# TYPE bot_queue_active_depth gauge");
+      lines.push(`bot_queue_active_depth ${q.activeDepth}`);
+      lines.push("# HELP bot_queue_dead_letter_total Total bot jobs moved to DEAD_LETTER.");
+      lines.push("# TYPE bot_queue_dead_letter_total gauge");
+      lines.push(`bot_queue_dead_letter_total ${q.deadLetter}`);
+      lines.push("# HELP bot_queue_utilization_pct Percentage of max bot queue capacity currently in use.");
+      lines.push("# TYPE bot_queue_utilization_pct gauge");
+      lines.push(`bot_queue_utilization_pct ${q.utilizationPct}`);
+      const workers = this.heartbeatService.listHeartbeats(now);
+      const activeWorkers = workers.filter((w) => w.status !== "STOPPED" && !w.isStale).length;
+      const staleWorkers = workers.filter((w) => w.isStale).length;
+      lines.push("# HELP worker_heartbeats_active Number of healthy active worker processes.");
+      lines.push("# TYPE worker_heartbeats_active gauge");
+      lines.push(`worker_heartbeats_active ${activeWorkers}`);
+      lines.push("# HELP worker_heartbeats_stale Number of worker processes with stale heartbeats.");
+      lines.push("# TYPE worker_heartbeats_stale gauge");
+      lines.push(`worker_heartbeats_stale ${staleWorkers}`);
+      for (const w of workers) {
+        const safeRole = w.service_role.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const safeId = w.worker_id.replace(/[^a-zA-Z0-9_-]/g, "_");
+        lines.push(`worker_event_loop_lag_ms{role="${safeRole}",worker="${safeId}"} ${w.event_loop_lag_ms}`);
+        lines.push(`worker_cpu_usage_pct{role="${safeRole}",worker="${safeId}"} ${w.cpu_pct}`);
+      }
+    } catch {
+    }
     return lines.join("\n") + "\n";
   }
 };
@@ -4528,7 +5235,7 @@ var BinanceWsHandler = class {
     this.middleware = new WsClientMiddleware({
       provider: "binance",
       urlFactory: () => {
-        const streamNames = this.symbols.map((s) => `${s}@bookTicker`).join("/");
+        const streamNames = this.symbols.map((s) => `${s}@ticker`).join("/");
         return `wss://stream.binance.com:9443/stream?streams=${streamNames}`;
       },
       socketFactory: options?.socketFactory,
@@ -4590,6 +5297,7 @@ var BinanceWsHandler = class {
       provider: "binance",
       status: metrics.status,
       readyState: metrics.readyState,
+      endpoint: `wss://stream.binance.com:9443/stream?streams=${this.symbols.map((s) => `${s}@ticker`).join("/")}`,
       symbolsTracked: this.symbols,
       lastMessageTime: this.lastMessageTime,
       latencyMs: this.lastLatencyMs,
@@ -4612,10 +5320,23 @@ var BinanceWsHandler = class {
   handleRawTicker(p) {
     if (!p || !p.s) return;
     const sym = String(p.s).toUpperCase();
-    const bidPrice = parseFloat(p.b);
-    const askPrice = parseFloat(p.a);
-    if (!Number.isFinite(bidPrice) || !Number.isFinite(askPrice) || bidPrice <= 0 || askPrice <= 0) return;
-    const midPrice = (bidPrice + askPrice) / 2;
+    const rawLast = parseFloat(p.c);
+    const rawBid = parseFloat(p.b);
+    const rawAsk = parseFloat(p.a);
+    const hasLast = Number.isFinite(rawLast) && rawLast > 0;
+    const hasBid = Number.isFinite(rawBid) && rawBid > 0;
+    const hasAsk = Number.isFinite(rawAsk) && rawAsk > 0;
+    if (!hasLast && (!hasBid || !hasAsk)) return;
+    const lastPrice = hasLast ? rawLast : (rawBid + rawAsk) / 2;
+    const bidPrice = hasBid ? rawBid : lastPrice;
+    const askPrice = hasAsk ? rawAsk : lastPrice;
+    if (!Number.isFinite(lastPrice) || !Number.isFinite(bidPrice) || !Number.isFinite(askPrice)) return;
+    if (lastPrice <= 0 || bidPrice <= 0 || askPrice <= 0) return;
+    const rawQuoteVol = parseFloat(p.q);
+    const rawBaseVol = parseFloat(p.v);
+    const volume24h = Number.isFinite(rawQuoteVol) && rawQuoteVol >= 0 ? rawQuoteVol : Number.isFinite(rawBaseVol) && rawBaseVol >= 0 ? rawBaseVol * lastPrice : 0;
+    const rawHigh = parseFloat(p.h);
+    const rawLow = parseFloat(p.l);
     const now = Date.now();
     const eventTime = Number(p.E || p.T || 0);
     const latency = eventTime > 0 ? Math.max(1, now - eventTime) : 22;
@@ -4625,8 +5346,10 @@ var BinanceWsHandler = class {
       symbol: sym,
       bidPrice,
       askPrice,
-      lastPrice: midPrice,
-      volume24h: 15e8,
+      lastPrice,
+      volume24h,
+      high24h: Number.isFinite(rawHigh) && rawHigh > 0 ? rawHigh : void 0,
+      low24h: Number.isFinite(rawLow) && rawLow > 0 ? rawLow : void 0,
       timestamp: now,
       latencyMs: latency
     };
@@ -4658,6 +5381,7 @@ var BybitWsHandler = class {
     this.lastLatencyMs = 42;
     this.onTickerCallbacks = /* @__PURE__ */ new Set();
     this.onSeveredCallbacks = /* @__PURE__ */ new Set();
+    this.symbolSnapshots = /* @__PURE__ */ new Map();
     if (symbols && symbols.length > 0) {
       this.symbols = symbols.map((s) => s.toUpperCase().replace(/[-_/]/g, ""));
     }
@@ -4674,6 +5398,7 @@ var BybitWsHandler = class {
       connectTimeoutMs: options?.connectTimeoutMs ?? 8e3,
       onOpen: () => {
         this.lastMessageTime = Date.now();
+        this.symbolSnapshots.clear();
         const subscribeMsg = {
           op: "subscribe",
           args: this.symbols.map((sym) => `tickers.${sym}`)
@@ -4729,6 +5454,7 @@ var BybitWsHandler = class {
       provider: "bybit",
       status: metrics.status,
       readyState: metrics.readyState,
+      endpoint: this.url,
       symbolsTracked: this.symbols,
       lastMessageTime: this.lastMessageTime,
       latencyMs: this.lastLatencyMs,
@@ -4751,12 +5477,33 @@ var BybitWsHandler = class {
   handleBybitTicker(d, ts) {
     if (!d || !d.symbol) return;
     const sym = String(d.symbol).toUpperCase();
-    const lastPriceRaw = parseFloat(d.lastPrice);
-    const bidPrice = parseFloat(d.bid1Price) || lastPriceRaw * 0.9998;
-    const askPrice = parseFloat(d.ask1Price) || lastPriceRaw * 1.0002;
-    const lastPrice = lastPriceRaw || (bidPrice + askPrice) / 2;
-    if (!Number.isFinite(bidPrice) || !Number.isFinite(askPrice) || !Number.isFinite(lastPrice)) return;
-    if (bidPrice <= 0 || askPrice <= 0 || lastPrice <= 0) return;
+    const prev = this.symbolSnapshots.get(sym) || {};
+    const parsedLast = parseFloat(d.lastPrice);
+    const parsedBid = parseFloat(d.bid1Price);
+    const parsedAsk = parseFloat(d.ask1Price);
+    const parsedTurnover = parseFloat(d.turnover24h);
+    const parsedBaseVol = parseFloat(d.volume24h);
+    const parsedHigh = parseFloat(d.highPrice24h);
+    const parsedLow = parseFloat(d.lowPrice24h);
+    const lastPriceCandidate = Number.isFinite(parsedLast) && parsedLast > 0 ? parsedLast : prev.lastPrice;
+    const bidCandidate = Number.isFinite(parsedBid) && parsedBid > 0 ? parsedBid : prev.bidPrice;
+    const askCandidate = Number.isFinite(parsedAsk) && parsedAsk > 0 ? parsedAsk : prev.askPrice;
+    const lastPrice = lastPriceCandidate && lastPriceCandidate > 0 ? lastPriceCandidate : bidCandidate && askCandidate ? (bidCandidate + askCandidate) / 2 : 0;
+    const bidPrice = bidCandidate && bidCandidate > 0 ? bidCandidate : lastPrice;
+    const askPrice = askCandidate && askCandidate > 0 ? askCandidate : lastPrice;
+    if (!Number.isFinite(lastPrice) || !Number.isFinite(bidPrice) || !Number.isFinite(askPrice)) return;
+    if (lastPrice <= 0 || bidPrice <= 0 || askPrice <= 0) return;
+    const volume24h = Number.isFinite(parsedTurnover) && parsedTurnover >= 0 ? parsedTurnover : Number.isFinite(parsedBaseVol) && parsedBaseVol >= 0 ? parsedBaseVol * lastPrice : prev.volume24h ?? 0;
+    const high24h = Number.isFinite(parsedHigh) && parsedHigh > 0 ? parsedHigh : prev.high24h;
+    const low24h = Number.isFinite(parsedLow) && parsedLow > 0 ? parsedLow : prev.low24h;
+    this.symbolSnapshots.set(sym, {
+      lastPrice,
+      bidPrice,
+      askPrice,
+      volume24h,
+      high24h,
+      low24h
+    });
     const now = Date.now();
     const latency = ts && Number.isFinite(Number(ts)) ? Math.max(1, now - Number(ts)) : 28;
     this.lastLatencyMs = latency;
@@ -4766,7 +5513,9 @@ var BybitWsHandler = class {
       bidPrice,
       askPrice,
       lastPrice,
-      volume24h: parseFloat(d.volume24h) || 89e7,
+      volume24h,
+      high24h,
+      low24h,
       timestamp: now,
       latencyMs: latency
     };
@@ -4775,6 +5524,130 @@ var BybitWsHandler = class {
         cb(ticker);
       } catch {
       }
+    }
+  }
+};
+
+// src/server/workers/coinGeckoUsdtService.ts
+var DEFAULT_COINGECKO_URL = "https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=idr,usd&include_last_updated_at=true";
+var CoinGeckoUsdtService = class {
+  constructor(options) {
+    this.lastQuote = null;
+    this.lastFetchAt = null;
+    this.lastError = null;
+    this.consecutiveErrors = 0;
+    this.nextRetryAt = null;
+    this.inFlightPromise = null;
+    this.fetchFn = options?.fetchFn || fetch;
+    this.endpointUrl = options?.endpointUrl || DEFAULT_COINGECKO_URL;
+    this.timeoutMs = Math.max(1e3, options?.timeoutMs ?? 5e3);
+    this.minRefreshIntervalMs = Math.max(1e3, options?.minRefreshIntervalMs ?? 3e4);
+    this.backoffMs = Math.max(5e3, options?.backoffMs ?? 12e4);
+  }
+  getLatestQuote() {
+    return this.lastQuote ? { ...this.lastQuote } : null;
+  }
+  getStatus() {
+    const now = Date.now();
+    let status = "IDLE";
+    if (this.nextRetryAt && now < this.nextRetryAt) {
+      status = "BACKOFF";
+    } else if (this.lastError && !this.lastQuote) {
+      status = "ERROR";
+    } else if (this.lastQuote) {
+      status = "ACTIVE";
+    }
+    return {
+      provider: "coingecko",
+      status,
+      lastQuote: this.getLatestQuote(),
+      lastFetchAt: this.lastFetchAt,
+      lastError: this.lastError,
+      consecutiveErrors: this.consecutiveErrors,
+      nextRetryAt: this.nextRetryAt
+    };
+  }
+  /**
+   * Fetches latest Tether (USDT) price in IDR & USD from CoinGecko public API.
+   * Respects minRefreshIntervalMs & rate-limit backoff, and keeps the last valid
+   * quote cached if CoinGecko temporarily errors.
+   */
+  async fetchUsdtPrice(force = false) {
+    const now = Date.now();
+    if (this.nextRetryAt && now < this.nextRetryAt) {
+      return this.getLatestQuote();
+    }
+    if (!force && this.lastQuote && this.lastFetchAt && now - this.lastFetchAt < this.minRefreshIntervalMs) {
+      return this.getLatestQuote();
+    }
+    if (this.inFlightPromise) {
+      return this.inFlightPromise;
+    }
+    this.inFlightPromise = this.performFetch().finally(() => {
+      this.inFlightPromise = null;
+    });
+    return this.inFlightPromise;
+  }
+  async performFetch() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchFn(this.endpointUrl, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "SilentSmileExchange/1.0"
+        },
+        signal: controller.signal
+      });
+      this.lastFetchAt = Date.now();
+      if (response.status === 429) {
+        this.consecutiveErrors += 1;
+        this.lastError = "CoinGecko rate limited (HTTP 429)";
+        this.nextRetryAt = Date.now() + this.backoffMs;
+        return this.getLatestQuote();
+      }
+      if (!response.ok) {
+        this.consecutiveErrors += 1;
+        this.lastError = `CoinGecko HTTP ${response.status}`;
+        if (this.consecutiveErrors >= 3) {
+          this.nextRetryAt = Date.now() + this.backoffMs;
+        }
+        return this.getLatestQuote();
+      }
+      const payload = await response.json();
+      const tether = payload?.tether;
+      const rawIdr = Number(tether?.idr);
+      const rawUsd = Number(tether?.usd);
+      const rawUpdatedSec = Number(tether?.last_updated_at);
+      if (!Number.isFinite(rawIdr) || rawIdr < 1e4 || rawIdr > 25e3) {
+        this.consecutiveErrors += 1;
+        this.lastError = `Invalid CoinGecko USDT/IDR price: ${tether?.idr}`;
+        return this.getLatestQuote();
+      }
+      const validUsd = Number.isFinite(rawUsd) && rawUsd >= 0.5 && rawUsd <= 1.5 ? rawUsd : 1;
+      const now = Date.now();
+      const lastUpdated = Number.isFinite(rawUpdatedSec) && rawUpdatedSec > 0 ? rawUpdatedSec * 1e3 : now;
+      this.lastQuote = {
+        idrPrice: Math.round(rawIdr * 100) / 100,
+        usdPrice: Math.round(validUsd * 1e4) / 1e4,
+        lastUpdated,
+        fetchedAt: now
+      };
+      this.lastError = null;
+      this.consecutiveErrors = 0;
+      this.nextRetryAt = null;
+      return this.getLatestQuote();
+    } catch (err) {
+      this.lastFetchAt = Date.now();
+      this.consecutiveErrors += 1;
+      this.lastError = err?.name === "AbortError" ? "CoinGecko request timeout" : err?.message || "CoinGecko fetch error";
+      if (this.consecutiveErrors >= 3) {
+        this.nextRetryAt = Date.now() + Math.min(this.backoffMs, 6e4);
+      }
+      return this.getLatestQuote();
+    } finally {
+      clearTimeout(timer);
     }
   }
 };
@@ -4796,12 +5669,15 @@ var PriceAggregatorWorker = class {
       isStale: false
     };
     this.aggregationInterval = null;
+    this.coinGeckoInterval = null;
     this.isRunning = false;
     this.clearedAggregatesCount = 0;
     this.lastClearedAt = null;
     this.binanceHandler = binanceHandler || new BinanceWsHandler();
     this.bybitHandler = bybitHandler || new BybitWsHandler();
+    this.coinGeckoService = options?.coinGeckoService || new CoinGeckoUsdtService();
     this.staleThresholdMs = Math.max(100, options?.staleThresholdMs ?? 5e3);
+    this.coinGeckoPollIntervalMs = Math.max(5e3, options?.coinGeckoPollIntervalMs ?? 6e4);
     this.binanceHandler.onTicker((ticker) => {
       this.latestBinance.set(ticker.symbol, ticker);
       this.recalculateSymbol(ticker.symbol);
@@ -4834,6 +5710,10 @@ var PriceAggregatorWorker = class {
     this.isRunning = true;
     this.binanceHandler.start();
     this.bybitHandler.start();
+    void this.refreshUsdtFromCoinGecko(true);
+    this.coinGeckoInterval = setInterval(() => {
+      void this.refreshUsdtFromCoinGecko(false);
+    }, this.coinGeckoPollIntervalMs);
     this.aggregationInterval = setInterval(() => {
       this.recalculateAll();
     }, 1e3);
@@ -4844,8 +5724,35 @@ var PriceAggregatorWorker = class {
       clearInterval(this.aggregationInterval);
       this.aggregationInterval = null;
     }
+    if (this.coinGeckoInterval) {
+      clearInterval(this.coinGeckoInterval);
+      this.coinGeckoInterval = null;
+    }
     this.binanceHandler.stop();
     this.bybitHandler.stop();
+  }
+  /**
+   * Fetches latest USDT price from CoinGecko as automatic fallback when Binance/Bybit
+   * lacks direct USDT/IDR quotes and no active manual admin override is configured.
+   */
+  async refreshUsdtFromCoinGecko(force = false) {
+    const quote = await this.coinGeckoService.fetchUsdtPrice(force);
+    const now = Date.now();
+    if (quote && quote.idrPrice > 0) {
+      const hasActiveManualAdmin = this.fxRate.source === "MANUAL_ADMIN" && now <= this.fxRate.expiresAt;
+      if (!hasActiveManualAdmin) {
+        this.fxRate = {
+          source: "COINGECKO_FEED",
+          usdtIdrRate: Math.round(quote.idrPrice),
+          lastUpdated: quote.lastUpdated || now,
+          expiresAt: now + 36e5,
+          updatedBy: "coingecko_fallback",
+          isStale: false
+        };
+      }
+      this.syncUsdtFallbackAggregates(now);
+    }
+    return this.getFxRate();
   }
   setFxRate(newRate, source = "MANUAL_ADMIN", updatedBy = "admin") {
     this.fxRate = {
@@ -4873,6 +5780,7 @@ var PriceAggregatorWorker = class {
     return {
       binance: this.binanceHandler.getStatus(),
       bybit: this.bybitHandler.getStatus(),
+      coinGecko: this.coinGeckoService.getStatus(),
       activeSymbolsCount: this.aggregatedCache.size,
       fxRate: this.getFxRate(),
       staleThresholdMs: this.staleThresholdMs,
@@ -4948,7 +5856,9 @@ var PriceAggregatorWorker = class {
       }
     }
     for (const [sym, agg] of this.aggregatedCache.entries()) {
-      if (agg.primaryProvider === "internal") continue;
+      if (agg.primaryProvider === "internal" || agg.primaryProvider === "coingecko" || agg.primaryProvider === "manual") {
+        continue;
+      }
       if (!this.latestBinance.has(sym) && !this.latestBybit.has(sym) && now - agg.lastUpdated > maxAgeMs) {
         affected.add(sym);
       }
@@ -5087,6 +5997,59 @@ var PriceAggregatorWorker = class {
       }
     }
   }
+  syncUsdtFallbackAggregates(now = Date.now()) {
+    const cgQuote = this.coinGeckoService.getLatestQuote();
+    if (!this.latestBinance.has("USDTIDR") && !this.latestBybit.has("USDTIDR")) {
+      const hasActiveManualAdmin = this.fxRate.source === "MANUAL_ADMIN" && now <= this.fxRate.expiresAt;
+      const isCoinGecko = !hasActiveManualAdmin && (this.fxRate.source === "COINGECKO_FEED" || Boolean(cgQuote));
+      const rate = hasActiveManualAdmin ? this.fxRate.usdtIdrRate : cgQuote ? Math.round(cgQuote.idrPrice) : this.fxRate.usdtIdrRate || 16250;
+      const primaryProvider = hasActiveManualAdmin ? "manual" : isCoinGecko ? "coingecko" : "internal";
+      const halfSpread = Math.max(1, Math.round(rate * 3e-4));
+      const usdtIdrAgg = {
+        symbol: "USDTIDR",
+        primaryPrice: rate,
+        finalPrice: rate,
+        bidPrice: rate - halfSpread,
+        askPrice: rate + halfSpread,
+        spreadBps: 6,
+        primaryProvider,
+        confidenceScore: hasActiveManualAdmin ? 99 : isCoinGecko ? 92 : 80,
+        status: this.getFxRate().isStale ? "STALE" : "FRESH",
+        lastUpdated: cgQuote?.lastUpdated || this.fxRate.lastUpdated || now,
+        sourceCount: 1
+      };
+      this.aggregatedCache.set("USDTIDR", usdtIdrAgg);
+      for (const listener of this.listeners) {
+        try {
+          listener(usdtIdrAgg);
+        } catch {
+        }
+      }
+    }
+    if (cgQuote && cgQuote.usdPrice > 0 && !this.latestBinance.has("USDTUSD") && !this.latestBybit.has("USDTUSD")) {
+      const usd = cgQuote.usdPrice;
+      const usdtUsdAgg = {
+        symbol: "USDTUSD",
+        primaryPrice: usd,
+        finalPrice: usd,
+        bidPrice: Math.round((usd - 3e-4) * 1e4) / 1e4,
+        askPrice: Math.round((usd + 3e-4) * 1e4) / 1e4,
+        spreadBps: 6,
+        primaryProvider: "coingecko",
+        confidenceScore: 92,
+        status: now - cgQuote.fetchedAt > 3e5 ? "STALE" : "FRESH",
+        lastUpdated: cgQuote.lastUpdated || now,
+        sourceCount: 1
+      };
+      this.aggregatedCache.set("USDTUSD", usdtUsdAgg);
+      for (const listener of this.listeners) {
+        try {
+          listener(usdtUsdAgg);
+        } catch {
+        }
+      }
+    }
+  }
   recalculateAll() {
     const now = Date.now();
     this.clearStaleAggregates(this.staleThresholdMs, now);
@@ -5097,28 +6060,7 @@ var PriceAggregatorWorker = class {
     for (const sym of symbols) {
       this.recalculateSymbol(sym, now);
     }
-    const rate = this.fxRate.usdtIdrRate || 16250;
-    const usdtIdrAgg = {
-      symbol: "USDTIDR",
-      primaryPrice: rate,
-      secondaryPrice: rate - 2,
-      finalPrice: rate,
-      bidPrice: rate - 5,
-      askPrice: rate + 5,
-      spreadBps: 6,
-      primaryProvider: "internal",
-      confidenceScore: 99,
-      status: this.getFxRate().isStale ? "STALE" : "FRESH",
-      lastUpdated: now,
-      sourceCount: 1
-    };
-    this.aggregatedCache.set("USDTIDR", usdtIdrAgg);
-    for (const listener of this.listeners) {
-      try {
-        listener(usdtIdrAgg);
-      } catch {
-      }
-    }
+    this.syncUsdtFallbackAggregates(now);
   }
 };
 
@@ -5129,6 +6071,22 @@ function safeRound(num, decimals = 8) {
 }
 
 // src/simulation/quantLadder.ts
+function resolveReferencePriceFromAggregate(agg, provider) {
+  if (!agg || agg.status === "INVALID" || agg.status === "STALE") {
+    return 0;
+  }
+  if (provider === "binance") {
+    if (agg.primaryProvider === "binance" && agg.primaryPrice > 0) return agg.primaryPrice;
+    if (agg.secondaryProvider === "binance" && (agg.secondaryPrice || 0) > 0) return agg.secondaryPrice;
+    return 0;
+  }
+  if (provider === "bybit") {
+    if (agg.primaryProvider === "bybit" && agg.primaryPrice > 0) return agg.primaryPrice;
+    if (agg.secondaryProvider === "bybit" && (agg.secondaryPrice || 0) > 0) return agg.secondaryPrice;
+    return 0;
+  }
+  return agg.finalPrice > 0 ? agg.finalPrice : 0;
+}
 function roundToPrecision(val, decimals) {
   const factor = Math.pow(10, Math.max(0, decimals));
   return Math.round(val * factor) / factor;
@@ -5144,21 +6102,37 @@ function buildQuantBotLadder(params) {
     deterministic = false
   } = params;
   const refSym = bot.mapping?.referenceMarketSymbol || "BTCUSDT";
-  const refCurrent = rawRefCurrent > 0 ? rawRefCurrent : bot.mapping?.referenceAnchorPrice > 0 ? bot.mapping.referenceAnchorPrice : 72450;
+  const refCurrent = rawRefCurrent > 0 ? rawRefCurrent : bot.mapping?.referenceAnchorPrice > 0 ? bot.mapping.referenceAnchorPrice : 0;
+  if (refCurrent <= 0) {
+    return {
+      refCurrent: 0,
+      targetCalculatedMid: pairLastPrice > 0 ? pairLastPrice : 0,
+      bestBid: 0,
+      bestAsk: 0,
+      effectiveSpreadBps: 0,
+      bidLevels: [],
+      askLevels: [],
+      totalBidValue: 0,
+      totalAskQty: 0,
+      totalAskValue: 0,
+      warning: `Menunggu feed WebSocket live untuk ${refSym} (${bot.mapping?.referenceProvider || "aggregated"})`
+    };
+  }
   const refAnchor = bot.mapping?.referenceAnchorPrice > 0 ? bot.mapping.referenceAnchorPrice : refCurrent;
   const targetAnchor = bot.mapping?.targetAnchorPrice > 0 ? bot.mapping.targetAnchorPrice : pairLastPrice;
   const beta = bot.mapping?.sensitivityBeta ?? 1;
   let targetMid = targetAnchor;
   const mode = bot.mapping?.mappingMode;
+  const isDirectFeedMode = mode === "FX_CONVERTED_REFERENCE" || mode === "DIRECT_EQUIVALENT" || mode === "DIRECT_PRICE" || bot.mapping?.requiresFxConversion && mode !== "PERCENTAGE_RETURN" && mode !== "BETA_SCALED_RETURN";
   if (mode === "FX_CONVERTED_REFERENCE" || mode === "DIRECT_EQUIVALENT" || bot.mapping?.requiresFxConversion && mode !== "PERCENTAGE_RETURN" && mode !== "BETA_SCALED_RETURN") {
-    targetMid = refSym === "USDTIDR" ? refCurrent : refCurrent * (fxRateIdr > 0 ? fxRateIdr : 18200);
+    targetMid = refSym === "USDTIDR" ? refCurrent : refCurrent * (fxRateIdr > 0 ? fxRateIdr : 16250);
   } else if (mode === "DIRECT_PRICE") {
     targetMid = refCurrent;
   } else {
     const refReturn = refAnchor > 0 ? (refCurrent - refAnchor) / refAnchor : 0;
     targetMid = targetAnchor * (1 + beta * refReturn);
   }
-  if (bot.mapping?.maxDeviationBps && bot.mapping.maxDeviationBps > 0 && targetAnchor > 0) {
+  if (!isDirectFeedMode && bot.mapping?.maxDeviationBps && bot.mapping.maxDeviationBps > 0 && targetAnchor > 0) {
     const maxDev = bot.mapping.maxDeviationBps / 1e4;
     targetMid = Math.min(targetAnchor * (1 + maxDev), Math.max(targetAnchor * (1 - maxDev), targetMid));
   }
@@ -5286,6 +6260,8 @@ function buildQuantBotLadder(params) {
 var MMBotWorker = class {
   constructor(dbMgr, ledger, engineManager, priceAggregator) {
     this.isRunning = false;
+    this.isDraining = false;
+    this.inFlightPromise = null;
     this.loopInterval = null;
     this.botExecutionTimes = /* @__PURE__ */ new Map();
     this.botActiveOrderIds = /* @__PURE__ */ new Map();
@@ -5294,11 +6270,15 @@ var MMBotWorker = class {
     this.engineManager = engineManager;
     this.priceAggregator = priceAggregator;
   }
+  setPriceAggregator(priceAggregator) {
+    this.priceAggregator = priceAggregator;
+  }
   start() {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isDraining = false;
     this.loopInterval = setInterval(() => {
-      this.executeCycle().catch((err) => {
+      this.inFlightPromise = this.executeCycle().catch((err) => {
         console.error("[MMBotWorker] Execution cycle error:", err);
       });
     }, 1e3);
@@ -5309,6 +6289,38 @@ var MMBotWorker = class {
       clearInterval(this.loopInterval);
       this.loopInterval = null;
     }
+  }
+  async drainAndStop(timeoutMs = 1e4) {
+    this.isDraining = true;
+    this.stop();
+    if (this.inFlightPromise) {
+      await Promise.race([
+        this.inFlightPromise,
+        new Promise((resolve) => setTimeout(resolve, timeoutMs))
+      ]);
+    }
+  }
+  async executeSingleBot(botId) {
+    if (this.isDraining) return;
+    const row = this.dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId]);
+    if (!row) return;
+    const bot = this.hydrateBot(row);
+    if (bot.status !== "RUNNING" || bot.riskProfile?.killSwitchActive) {
+      const normalizedPair = bot.targetMarketSymbol.replace("_", "/");
+      const pairRow = this.dbMgr.queryOne(
+        'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
+        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+      );
+      if (pairRow) {
+        await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
+        this.dbMgr.execute(
+          "UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?",
+          [Date.now(), bot.id]
+        );
+      }
+      return;
+    }
+    await this.processBot(bot);
   }
   async cancelOrdersForBot(botId, userId, pairId) {
     return this.cancelExistingBotOrders(botId, userId, pairId);
@@ -5400,11 +6412,13 @@ var MMBotWorker = class {
     }
     this.botExecutionTimes.set(bot.id, now);
     const refSymbol = bot.mapping?.referenceMarketSymbol || "BTCUSDT";
+    const refProvider = bot.mapping?.referenceProvider || "aggregated";
     const refAgg = this.priceAggregator.getAggregatedPrice(refSymbol);
-    if (!refAgg || refAgg.status === "INVALID" || refAgg.status === "STALE" || refAgg.finalPrice <= 0) {
+    const refCurrent = resolveReferencePriceFromAggregate(refAgg, refProvider);
+    if (!refAgg || refCurrent <= 0) {
       this.dbMgr.execute(
         "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
-        [`Waiting for valid reference feed (${refSymbol})`, now, bot.id]
+        [`Waiting for live ${refProvider} WS feed (${refSymbol})`, now, bot.id]
       );
       return;
     }
@@ -5433,8 +6447,8 @@ var MMBotWorker = class {
     const maxInventoryBase = bot.riskProfile?.maxInventoryBase ?? 1e3;
     const ladder = buildQuantBotLadder({
       bot,
-      refCurrent: refAgg.finalPrice,
-      fxRateIdr: fxRate.usdtIdrRate || 18200,
+      refCurrent,
+      fxRateIdr: fxRate.usdtIdrRate || 16250,
       pairLastPrice: pairRow.last_price || 1e9,
       amountDecimals: basePrec,
       priceDecimals: quotePrec,
@@ -5558,7 +6572,7 @@ var MMBotWorker = class {
 };
 
 // src/server/services/bots/VolumeExecutionV2Service.ts
-import crypto9 from "node:crypto";
+import crypto11 from "node:crypto";
 
 // src/server/ledger/PrecisionMath.ts
 var POW10_CACHE = /* @__PURE__ */ new Map();
@@ -5790,6 +6804,8 @@ function defaultRiskState() {
 var VolumeExecutionV2Service = class {
   constructor(dbMgr, ledger, engineManager, priceAggregator) {
     this.isRunning = false;
+    this.isDraining = false;
+    this.inFlightPromise = null;
     this.loopInterval = null;
     this.processingBotIds = /* @__PURE__ */ new Set();
     this.dbMgr = dbMgr;
@@ -5803,11 +6819,13 @@ var VolumeExecutionV2Service = class {
   start(intervalMs = 1e3) {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isDraining = false;
     this.recoverAll().catch((err) => {
       console.error("[VolumeExecutionV2Service] Startup recovery error:", err);
     });
     this.loopInterval = setInterval(() => {
-      this.executeSchedulerTick().catch((err) => {
+      if (this.isDraining) return;
+      this.inFlightPromise = this.executeSchedulerTick().catch((err) => {
         console.error("[VolumeExecutionV2Service] Scheduler tick error:", err);
       });
     }, Math.max(250, intervalMs));
@@ -5817,6 +6835,16 @@ var VolumeExecutionV2Service = class {
     if (this.loopInterval) {
       clearInterval(this.loopInterval);
       this.loopInterval = null;
+    }
+  }
+  async drainAndStop(timeoutMs = 1e4) {
+    this.isDraining = true;
+    this.stop();
+    if (this.inFlightPromise) {
+      await Promise.race([
+        this.inFlightPromise,
+        new Promise((resolve) => setTimeout(resolve, timeoutMs))
+      ]);
     }
   }
   // =========================================================================
@@ -5955,6 +6983,9 @@ var VolumeExecutionV2Service = class {
       referencePriceSource: ["INTERNAL_BOOK", "AGGREGATED_FEED", "HYBRID"].includes(
         String(raw.referencePriceSource || "HYBRID")
       ) ? raw.referencePriceSource : "HYBRID",
+      referenceProvider: ["aggregated", "binance", "bybit"].includes(
+        String(raw.referenceProvider || "aggregated")
+      ) ? raw.referenceProvider : "aggregated",
       minPriceCollar: PrecisionMath.formatAtomicToDecimal(minCollarAtomic, pair.quotePrecision, true),
       maxPriceCollar: PrecisionMath.formatAtomicToDecimal(maxCollarAtomic, pair.quotePrecision, true),
       maxSlippageBps,
@@ -5977,7 +7008,7 @@ var VolumeExecutionV2Service = class {
   // =========================================================================
   createBot(rawConfig, actor, options) {
     const { config, pair, targetQtyAtomic } = this.normalizeAndValidateConfig(rawConfig, actor);
-    const botId = `vbot_${Date.now()}_${crypto9.randomBytes(4).toString("hex")}`;
+    const botId = `vbot_${Date.now()}_${crypto11.randomBytes(4).toString("hex")}`;
     const now = Date.now();
     const status = options?.deploy ? "READY" : "DRAFT";
     const checkpoint = defaultCheckpoint();
@@ -6551,7 +7582,7 @@ var VolumeExecutionV2Service = class {
     if (dup) return;
     const expiresAt = nowMs + config.orderTimeoutMs;
     if (row.execution_mode === "SIMULATION") {
-      const simOrderId = `simord_${crypto9.randomBytes(8).toString("hex")}`;
+      const simOrderId = `simord_${crypto11.randomBytes(8).toString("hex")}`;
       this.dbMgr.execute(
         `INSERT INTO volume_bot_orders (
           id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
@@ -6578,7 +7609,7 @@ var VolumeExecutionV2Service = class {
       );
       const simMatch = this.evaluateSimulatedMatch(pair, row.execution_side, orderPriceAtomic, sliceQtyAtomic, row.account_id);
       if (simMatch.filledAtomic > 0n) {
-        const simTradeId = `simtrd_${crypto9.randomBytes(8).toString("hex")}`;
+        const simTradeId = `simtrd_${crypto11.randomBytes(8).toString("hex")}`;
         const feeBps = simMatch.isTaker ? pair.takerFeeBps : pair.makerFeeBps;
         const feeAsset = row.execution_side === "BUY" ? pair.baseAsset : pair.quoteAsset;
         const feeBaseSource = row.execution_side === "BUY" ? simMatch.filledAtomic : simMatch.quoteTotalAtomic;
@@ -6599,7 +7630,7 @@ var VolumeExecutionV2Service = class {
               fee_atomic, order_id, trade_id, details_json, timestamp
             ) VALUES (?, ?, ?, 'SIM_FILL', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              `simevt_${crypto9.randomBytes(8).toString("hex")}`,
+              `simevt_${crypto11.randomBytes(8).toString("hex")}`,
               row.id,
               pair.id,
               row.execution_side,
@@ -6651,7 +7682,7 @@ var VolumeExecutionV2Service = class {
       return;
     }
     const engine = this.engineManager.getEngine(pair.id);
-    const liveOrderId = `vord_${crypto9.randomBytes(8).toString("hex")}`;
+    const liveOrderId = `vord_${crypto11.randomBytes(8).toString("hex")}`;
     this.dbMgr.execute(
       `INSERT INTO volume_bot_orders (
         id, bot_id, idempotency_key, pair_id, execution_mode, side, order_type,
@@ -6788,7 +7819,7 @@ var VolumeExecutionV2Service = class {
           price_atomic, amount_atomic, quote_total_atomic, fee_atomic, fee_asset, slippage_bps, timestamp
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          `vbtrd_${crypto9.randomBytes(8).toString("hex")}`,
+          `vbtrd_${crypto11.randomBytes(8).toString("hex")}`,
           params.tradeId,
           params.botId,
           params.orderId,
@@ -6861,28 +7892,34 @@ var VolumeExecutionV2Service = class {
       }
       return { ok: true, priceAtomic: bookMidAtomic, reason: "INTERNAL_BOOK_MID" };
     }
-    const refSymbol = `${pair.baseAsset}USDT`;
+    const refProvider = config.referenceProvider || "aggregated";
+    const refSymbol = pair.baseAsset === "USDT" && pair.quoteAsset === "IDR" ? "USDTIDR" : `${pair.baseAsset}USDT`;
     const agg = this.priceAggregator?.getAggregatedPrice(refSymbol);
     const fxCfg = this.priceAggregator?.getFxRate();
     const fxRate = fxCfg && fxCfg.usdtIdrRate > 0 ? fxCfg.usdtIdrRate : 16250;
-    if (agg && agg.finalPrice > 0) {
+    const providerPrice = resolveReferencePriceFromAggregate(agg, refProvider);
+    if (agg && providerPrice > 0) {
       const ageMs = nowMs - agg.lastUpdated;
-      const fxStale = pair.quoteAsset === "IDR" && Boolean(fxCfg?.isStale);
+      const fxStale = pair.quoteAsset === "IDR" && refSymbol !== "USDTIDR" && Boolean(fxCfg?.isStale);
       if (ageMs > config.staleMarketDataMaxAgeMs || agg.status === "STALE" || agg.status === "INVALID" || fxStale) {
         if (config.referencePriceSource === "AGGREGATED_FEED") {
           return {
             ok: false,
             priceAtomic: 0n,
             stale: true,
-            reason: `STALE_REFERENCE_DATA (age=${ageMs}ms > max=${config.staleMarketDataMaxAgeMs}ms, fxStale=${fxStale})`
+            reason: `STALE_REFERENCE_DATA (${refProvider}:${refSymbol}, age=${ageMs}ms > max=${config.staleMarketDataMaxAgeMs}ms, fxStale=${fxStale})`
           };
         }
       } else {
-        const quoteMultiplier = pair.quoteAsset === "IDR" ? fxRate : 1;
-        const estimatedQuote = (agg.finalPrice * quoteMultiplier).toFixed(pair.quotePrecision);
+        const quoteMultiplier = refSymbol === "USDTIDR" ? 1 : pair.quoteAsset === "IDR" ? fxRate : 1;
+        const estimatedQuote = (providerPrice * quoteMultiplier).toFixed(pair.quotePrecision);
         const feedAtomic = PrecisionMath.parseDecimalToAtomic(estimatedQuote, pair.quotePrecision);
         if (feedAtomic > 0n) {
-          return { ok: true, priceAtomic: feedAtomic, reason: "AGGREGATED_FEED" };
+          return {
+            ok: true,
+            priceAtomic: feedAtomic,
+            reason: `WS_FEED_${refProvider.toUpperCase()} (${refSymbol})`
+          };
         }
       }
     } else if (config.referencePriceSource === "AGGREGATED_FEED") {
@@ -6890,7 +7927,7 @@ var VolumeExecutionV2Service = class {
         ok: false,
         priceAtomic: 0n,
         stale: true,
-        reason: `AGGREGATED_FEED_UNAVAILABLE (${refSymbol})`
+        reason: `AGGREGATED_FEED_UNAVAILABLE (${refProvider}:${refSymbol})`
       };
     }
     if (bookMidAtomic > 0n) {
@@ -7408,7 +8445,7 @@ var VolumeExecutionV2Service = class {
       `INSERT INTO volume_bot_config_versions (id, bot_id, config_version, config_json, changed_by, reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
-        `vcfg_${crypto9.randomBytes(8).toString("hex")}`,
+        `vcfg_${crypto11.randomBytes(8).toString("hex")}`,
         botId,
         version,
         JSON.stringify(config),
@@ -7423,7 +8460,7 @@ var VolumeExecutionV2Service = class {
       `INSERT INTO volume_bot_logs (id, bot_id, execution_mode, level, event_type, message, details_json, timestamp)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        `vblog_${crypto9.randomBytes(8).toString("hex")}`,
+        `vblog_${crypto11.randomBytes(8).toString("hex")}`,
         botId,
         executionMode,
         level,
@@ -7839,10 +8876,21 @@ function createMMConsoleVolumeBotAdapter(dbMgr, authService, complianceService, 
 }
 
 // src/server/routes.ts
-function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycService, walletService, apiKeyService, complianceService, metricsCollector) {
+function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycService, walletService, apiKeyService, complianceService, metricsCollector, isolationDeps = {}) {
   const router = Router2();
   const listingService = new ListingService(dbMgr, ledgerService, engineManager);
   const { requireAuth, requireRole, requireKyc } = createAuthMiddleware(authService);
+  const jobQueue = isolationDeps.jobQueue || new BotJobQueueService(dbMgr);
+  const heartbeatService = isolationDeps.heartbeatService || new WorkerHeartbeatService(dbMgr);
+  const outboxService = isolationDeps.outboxService || new OutboxService(dbMgr);
+  const resolveMarketDataProvider = () => {
+    if (isolationDeps.marketDataProvider) return isolationDeps.marketDataProvider;
+    try {
+      return WorkerSupervisor.getInstance().priceAggregator;
+    } catch {
+      return null;
+    }
+  };
   const logAudit = (req, action, resource, payload) => {
     const actorId = req.user?.userId || "anonymous";
     const ip = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
@@ -9092,6 +10140,16 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         const supervisor = WorkerSupervisor.getInstance();
         await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
       } catch {
+        const openOrds = dbMgr.query(
+          "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+          [bot.account_id, bot.target_market_symbol]
+        );
+        for (const o of openOrds) {
+          try {
+            await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+          } catch {
+          }
+        }
       }
       dbMgr.execute("DELETE FROM mm_bots WHERE id = ?", [req.params.id]);
       logAudit(req, "DELETE_MM_BOT", `bot:${req.params.id}`, { name: bot.name });
@@ -9115,6 +10173,16 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           const supervisor = WorkerSupervisor.getInstance();
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
         } catch {
+          const openOrds = dbMgr.query(
+            "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+            [bot.account_id, bot.target_market_symbol]
+          );
+          for (const o of openOrds) {
+            try {
+              await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+            } catch {
+            }
+          }
         }
       }
       dbMgr.execute(
@@ -9127,6 +10195,16 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           supervisor.mmBotWorker.executeCycle().catch(() => {
           });
         } catch {
+          try {
+            jobQueue.enqueueJob({
+              botId: bot.id,
+              botType: "MM_BOT_TICK",
+              userId: bot.account_id,
+              idempotencyKey: `mm_start_${bot.id}_${Math.floor(Date.now() / 1e3)}`,
+              priority: 10
+            });
+          } catch {
+          }
         }
       }
       logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
@@ -9145,6 +10223,18 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
         }
       } catch {
+        for (const bot of runningBots) {
+          const openOrds = dbMgr.query(
+            "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+            [bot.account_id, bot.target_market_symbol]
+          );
+          for (const o of openOrds) {
+            try {
+              await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+            } catch {
+            }
+          }
+        }
       }
       dbMgr.execute(
         "UPDATE mm_bots SET status = 'STOPPED', active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ?",
@@ -9196,14 +10286,39 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       res.status(400).json({ success: false, error: err.message });
     }
   });
-  router.get("/mm/fx-rate", (_req, res) => {
+  router.get("/mm/fx-rate", async (_req, res) => {
     try {
+      const now = Date.now();
       const latestFx = dbMgr.queryOne("SELECT * FROM fx_rates ORDER BY created_at DESC LIMIT 1");
-      res.json({
+      if (latestFx && latestFx.source === "MANUAL_ADMIN" && Number(latestFx.expires_at) > now) {
+        return res.json({
+          success: true,
+          rate: latestFx.rate,
+          source: latestFx.source,
+          expiresAt: latestFx.expires_at
+        });
+      }
+      try {
+        const mdProvider = resolveMarketDataProvider();
+        if (mdProvider) {
+          let fx = mdProvider.getFxRate();
+          if (fx.source !== "COINGECKO_FEED") {
+            fx = await mdProvider.refreshUsdtFromCoinGecko(false);
+          }
+          return res.json({
+            success: true,
+            rate: fx.usdtIdrRate,
+            source: fx.source,
+            expiresAt: fx.expiresAt
+          });
+        }
+      } catch {
+      }
+      return res.json({
         success: true,
         rate: latestFx ? latestFx.rate : 16250,
         source: latestFx ? latestFx.source : "BANK_INDONESIA",
-        expiresAt: latestFx ? latestFx.expires_at : Date.now() + 864e5
+        expiresAt: latestFx ? latestFx.expires_at : now + 864e5
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -9223,8 +10338,8 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
         [`fx_${now}`, source || "MANUAL_ADMIN", "USDT/IDR", numRate, expiresAt, req.user.userId, now]
       );
       try {
-        const supervisor = WorkerSupervisor.getInstance();
-        supervisor.priceAggregator.setFxRate(numRate, source || "MANUAL_ADMIN", req.user.userId);
+        const mdProvider = resolveMarketDataProvider();
+        mdProvider?.setFxRate(numRate, source || "MANUAL_ADMIN", req.user.userId);
       } catch {
       }
       logAudit(req, "SET_MANUAL_FX_RATE", "USDT/IDR", { rate: numRate, source, expiresAt });
@@ -9244,6 +10359,15 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   });
   router.get("/mm/feeds/live", (_req, res) => {
     try {
+      const mdProvider = resolveMarketDataProvider();
+      if (mdProvider) {
+        return res.json({
+          success: true,
+          isRunning: true,
+          feedHealth: mdProvider.getFeedHealth(),
+          aggregatedPrices: mdProvider.getAllAggregatedPrices()
+        });
+      }
       const supervisor = WorkerSupervisor.getInstance();
       res.json({ success: true, ...supervisor.getStatus() });
     } catch (err) {
@@ -9256,8 +10380,31 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   });
   router.get("/mm/workers/status", requireAuth, (_req, res) => {
     try {
+      const mdProvider = resolveMarketDataProvider();
+      const heartbeats = heartbeatService.listHeartbeats();
+      const queueStats = jobQueue.getQueueStats();
+      const outboxStats = outboxService.getStats();
+      if (mdProvider) {
+        return res.json({
+          success: true,
+          isRunning: true,
+          isolatedMode: true,
+          feedHealth: mdProvider.getFeedHealth(),
+          aggregatedPrices: mdProvider.getAllAggregatedPrices(),
+          heartbeats,
+          queueStats,
+          outboxStats
+        });
+      }
       const supervisor = WorkerSupervisor.getInstance();
-      res.json({ success: true, ...supervisor.getStatus() });
+      res.json({
+        success: true,
+        ...supervisor.getStatus(),
+        isolatedMode: false,
+        heartbeats,
+        queueStats,
+        outboxStats
+      });
     } catch (err) {
       res.status(503).json({
         success: false,
@@ -9267,13 +10414,51 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
       });
     }
   });
+  router.get("/admin/workers/status", requireAuth, requireRole("admin"), (_req, res) => {
+    try {
+      res.json({
+        success: true,
+        heartbeats: heartbeatService.listHeartbeats(),
+        queueStats: jobQueue.getQueueStats(),
+        outboxStats: outboxService.getStats()
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/admin/workers/dead-letter", requireAuth, requireRole("admin"), (req, res) => {
+    try {
+      const limit = Number(req.query.limit || 100);
+      res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/admin/workers/dead-letter/:id/requeue", requireAuth, requireRole("admin"), (req, res) => {
+    try {
+      const job = jobQueue.requeueDeadLetterJob(req.params.id);
+      if (!job) return res.status(404).json({ success: false, error: "Dead-letter job not found" });
+      logAudit(req, "REQUEUE_DEAD_LETTER_JOB", `bjob:${req.params.id}`);
+      res.json({ success: true, job });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
   let fallbackVolumeService = null;
   const getVolumeService = () => {
     try {
       return WorkerSupervisor.getInstance().volumeExecutionService;
     } catch {
+      const mdProvider = resolveMarketDataProvider();
       if (!fallbackVolumeService) {
-        fallbackVolumeService = new VolumeExecutionV2Service(dbMgr, ledgerService, engineManager);
+        fallbackVolumeService = new VolumeExecutionV2Service(
+          dbMgr,
+          ledgerService,
+          engineManager,
+          mdProvider || void 0
+        );
+      } else if (mdProvider) {
+        fallbackVolumeService.setPriceAggregator(mdProvider);
       }
       return fallbackVolumeService;
     }
@@ -9289,116 +10474,935 @@ function createApiRouter(dbMgr, authService, ledgerService, engineManager, kycSe
   return router;
 }
 
-// src/server/app.ts
-async function bootstrap() {
-  const app = express();
-  app.set("trust proxy", 1);
-  const server = http.createServer(app);
-  const PORT = Number(process.env.PORT) || 3e3;
-  app.use(express.json({ limit: "10mb" }));
-  app.use(express.urlencoded({ extended: true }));
-  app.use(cookieParser());
-  await dbManager.initialize();
-  await runMigrations(dbManager);
-  const authService = new AuthService(dbManager);
-  const ledgerService = new LedgerService(dbManager);
-  const kycService = new KycService(dbManager);
-  const walletService = new WalletService(dbManager, ledgerService, kycService);
-  const apiKeyService = new ApiKeyService(dbManager);
-  const complianceService = new ComplianceService(dbManager);
-  const metricsCollector = new MetricsCollector(dbManager);
-  const engineManager = EngineManager.getInstance(dbManager, ledgerService);
-  await engineManager.initialize();
-  const workerSupervisor = WorkerSupervisor.initialize(dbManager, ledgerService, engineManager);
-  workerSupervisor.start();
-  const wss = new WebSocketServer({ noServer: true });
-  const clientSubscriptions = /* @__PURE__ */ new Map();
-  wss.on("error", (err) => {
-    console.error("[WebSocketServer] Error:", err.message);
+// src/server/isolation/internalRouter.ts
+import { Router as Router3 } from "express";
+
+// src/server/isolation/internalAuth.ts
+import crypto12 from "node:crypto";
+var ephemeralRuntimeSecret = null;
+function getInternalServiceSecret() {
+  if (process.env.INTERNAL_SERVICE_SECRET && process.env.INTERNAL_SERVICE_SECRET.trim().length >= 16) {
+    return process.env.INTERNAL_SERVICE_SECRET.trim();
+  }
+  if (!ephemeralRuntimeSecret) {
+    ephemeralRuntimeSecret = crypto12.randomBytes(32).toString("hex");
+  }
+  return ephemeralRuntimeSecret;
+}
+function canonicalInternalBodyString(bodyPayload) {
+  if (bodyPayload === void 0 || bodyPayload === null) return "";
+  if (typeof bodyPayload === "string") return bodyPayload === "{}" ? "" : bodyPayload;
+  if (typeof bodyPayload === "object" && !Array.isArray(bodyPayload) && Object.keys(bodyPayload).length === 0) {
+    return "";
+  }
+  return JSON.stringify(bodyPayload);
+}
+function buildInternalAuthHeaders(serviceRole, method, urlPath, bodyPayload) {
+  const secret = getInternalServiceSecret();
+  const timestamp = String(Date.now());
+  const bodyStr = method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD" ? "" : canonicalInternalBodyString(bodyPayload);
+  const bodyHash = crypto12.createHash("sha256").update(bodyStr).digest("hex");
+  const signingString = `${serviceRole}:${timestamp}:${method.toUpperCase()}:${urlPath}:${bodyHash}`;
+  const signature = crypto12.createHmac("sha256", secret).update(signingString).digest("hex");
+  return {
+    "x-internal-service-role": serviceRole,
+    "x-internal-timestamp": timestamp,
+    "x-internal-signature": signature
+  };
+}
+function verifyInternalSignature(params) {
+  const maxSkewMs = params.maxSkewMs ?? 6e4;
+  const tsNum = Number(params.timestamp);
+  if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > maxSkewMs) {
+    return false;
+  }
+  const secret = getInternalServiceSecret();
+  const bodyHash = crypto12.createHash("sha256").update(params.bodyStr).digest("hex");
+  const signingString = `${params.role}:${params.timestamp}:${params.method.toUpperCase()}:${params.urlPath}:${bodyHash}`;
+  const expected = crypto12.createHmac("sha256", secret).update(signingString).digest("hex");
+  const sigBuf = Buffer.from(params.signature, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length) {
+    return false;
+  }
+  return crypto12.timingSafeEqual(sigBuf, expBuf);
+}
+function requireInternalAuth(req, res, next) {
+  const role = String(req.headers["x-internal-service-role"] || "");
+  const timestamp = String(req.headers["x-internal-timestamp"] || "");
+  const signature = String(req.headers["x-internal-signature"] || "");
+  if (!role || !timestamp || !signature) {
+    res.status(401).json({ success: false, error: "Unauthorized: Missing internal service credentials" });
+    return;
+  }
+  const bodyStr = req.method === "GET" || req.method === "HEAD" ? "" : canonicalInternalBodyString(req.body);
+  const ok = verifyInternalSignature({
+    role,
+    timestamp,
+    method: req.method,
+    urlPath: req.originalUrl || req.url,
+    bodyStr,
+    signature
   });
-  const enableViteHmr = process.env.ENABLE_HMR === "true" && process.env.DISABLE_HMR !== "true";
-  server.on("upgrade", (request, socket, head) => {
-    const reqUrl = request.url || "/";
-    if (reqUrl === "/ws" || reqUrl.startsWith("/ws?")) {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit("connection", ws, request);
+  if (!ok) {
+    res.status(403).json({ success: false, error: "Forbidden: Invalid internal service HMAC signature" });
+    return;
+  }
+  next();
+}
+
+// src/server/isolation/internalRouter.ts
+var SnapshotMarketDataProvider = class {
+  constructor(prices = [], fxRate) {
+    this.map = /* @__PURE__ */ new Map();
+    for (const p of prices) {
+      if (p && p.symbol) {
+        this.map.set(p.symbol.toUpperCase().replace(/[-_/]/g, ""), p);
+      }
+    }
+    this.fx = fxRate || {
+      source: "BANK_INDONESIA",
+      usdtIdrRate: 16250,
+      lastUpdated: Date.now(),
+      expiresAt: Date.now() + 864e5,
+      updatedBy: "system",
+      isStale: false
+    };
+  }
+  getAggregatedPrice(symbol) {
+    return this.map.get(symbol.toUpperCase().replace(/[-_/]/g, ""));
+  }
+  getAllAggregatedPrices() {
+    return Array.from(this.map.values());
+  }
+  getFxRate() {
+    return this.fx;
+  }
+  async refreshUsdtFromCoinGecko() {
+    return this.fx;
+  }
+  setFxRate(newRate, source = "MANUAL_ADMIN", updatedBy = "admin") {
+    this.fx = {
+      source,
+      usdtIdrRate: newRate,
+      lastUpdated: Date.now(),
+      expiresAt: Date.now() + 864e5,
+      updatedBy,
+      isStale: false
+    };
+  }
+  getFeedHealth() {
+    return { activeSymbolsCount: this.map.size, fxRate: this.fx };
+  }
+};
+function createInternalRouter(deps) {
+  const { dbMgr, ledgerService, engineManager, jobQueue, heartbeatService, outboxService } = deps;
+  const router = Router3();
+  const listingService = new ListingService(dbMgr, ledgerService, engineManager);
+  router.use(requireInternalAuth);
+  router.post("/engine/submit-order", async (req, res) => {
+    try {
+      const { pairId, userId, side, orderType, price, amount, orderId, clientOrderId } = req.body || {};
+      if (!pairId || !userId || !side || !orderType) {
+        return res.status(400).json({ success: false, error: "Missing required order fields" });
+      }
+      const result = await engineManager.submitOrder(pairId, {
+        userId,
+        side,
+        orderType,
+        price: Number(price),
+        amount: Number(amount),
+        orderId,
+        clientOrderId
       });
-    } else if (process.env.NODE_ENV === "production" || !enableViteHmr) {
-      socket.destroy();
+      outboxService.enqueue({
+        aggregateType: "ORDER",
+        aggregateId: result.orderId,
+        eventType: "ORDER_SUBMITTED",
+        topic: `depth:${pairId}`,
+        payload: { pairId, orderId: result.orderId, status: result.status, fillsCount: result.fills?.length || 0 }
+      });
+      dbMgr.saveToFile();
+      res.json({ success: true, result });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
     }
   });
-  wss.on("connection", (ws) => {
-    clientSubscriptions.set(ws, /* @__PURE__ */ new Set());
-    ws.on("error", (err) => {
-      console.error("[WebSocketClient] Error:", err.message);
-    });
-    ws.on("message", (message) => {
-      try {
-        const data = JSON.parse(message.toString());
-        if (data.action === "subscribe" && data.topic) {
-          const subs = clientSubscriptions.get(ws);
-          if (subs) subs.add(data.topic);
-          if (ws.readyState === WebSocket2.OPEN) {
-            ws.send(JSON.stringify({ event: "subscribed", topic: data.topic }));
-          }
-        } else if (data.action === "unsubscribe" && data.topic) {
-          const subs = clientSubscriptions.get(ws);
-          if (subs) subs.delete(data.topic);
-          if (ws.readyState === WebSocket2.OPEN) {
-            ws.send(JSON.stringify({ event: "unsubscribed", topic: data.topic }));
-          }
-        } else if (data.action === "ping") {
-          if (ws.readyState === WebSocket2.OPEN) {
-            ws.send(JSON.stringify({ event: "pong", timestamp: Date.now() }));
-          }
-        }
-      } catch (err) {
-        console.error("WS parse error:", err);
+  router.post("/engine/cancel-order", async (req, res) => {
+    try {
+      const { pairId, orderId, userId } = req.body || {};
+      const cancelled = await engineManager.cancelOrder(pairId, orderId, userId);
+      dbMgr.saveToFile();
+      res.json({ success: true, cancelled });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/engine/depth/:pair", (req, res) => {
+    try {
+      const pairId = decodeURIComponent(req.params.pair);
+      const limit = Number(req.query.limit || 25);
+      const depth = engineManager.getDepth(pairId, limit);
+      res.json({ success: true, depth });
+    } catch (err) {
+      res.status(404).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/engine/tickers", (_req, res) => {
+    res.json({ success: true, tickers: engineManager.getAllTickers() });
+  });
+  router.get("/engine/ticker/:pair", (req, res) => {
+    try {
+      const pairId = decodeURIComponent(req.params.pair);
+      res.json({ success: true, ticker: engineManager.getTicker(pairId) });
+    } catch (err) {
+      res.status(404).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/engine/trades/:pair", (req, res) => {
+    try {
+      const pairId = decodeURIComponent(req.params.pair);
+      const limit = Number(req.query.limit || 50);
+      res.json({ success: true, trades: engineManager.getRecentTrades(pairId, limit) });
+    } catch (err) {
+      res.status(404).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/engine/klines/:pair", (req, res) => {
+    try {
+      const pairId = decodeURIComponent(req.params.pair);
+      const interval = String(req.query.interval || "1m");
+      if (!KlineAggregator.isValidInterval(interval)) {
+        return res.status(400).json({ success: false, error: `Invalid interval ${interval}` });
       }
-    });
-    ws.on("close", () => {
-      clientSubscriptions.delete(ws);
+      const limit = Number(req.query.limit || 300);
+      const result = engineManager.getFormattedCandles(pairId, interval, { limit });
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(404).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/engine/balances/:userId", (req, res) => {
+    try {
+      const balances = ledgerService.getAllBalances(req.params.userId);
+      res.json({ success: true, balances });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/enqueue", (req, res) => {
+    try {
+      const { botId, botType, userId, environment, idempotencyKey, payload, priority, maxRetries, runAtMs } = req.body || {};
+      if (!botId || !botType || !userId || !idempotencyKey) {
+        return res.status(400).json({ success: false, error: "Missing required job fields" });
+      }
+      const out = jobQueue.enqueueJob({
+        botId,
+        botType,
+        userId,
+        environment,
+        idempotencyKey,
+        payload,
+        priority,
+        maxRetries,
+        runAtMs
+      });
+      res.status(out.deduplicated ? 200 : 201).json({ success: true, ...out });
+    } catch (err) {
+      if (err instanceof QueueBackpressureError) {
+        return res.status(429).json({
+          success: false,
+          code: "QUEUE_BACKPRESSURE",
+          error: err.message,
+          queueDepth: err.queueDepth,
+          maxQueueDepth: err.maxQueueDepth
+        });
+      }
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/claim", (req, res) => {
+    try {
+      const { workerId, limit, leaseMs, botTypes } = req.body || {};
+      if (!workerId) return res.status(400).json({ success: false, error: "workerId is required" });
+      const jobs = jobQueue.claimNextJobs(workerId, Number(limit || 1), leaseMs, botTypes);
+      res.json({ success: true, jobs });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/:id/running", (req, res) => {
+    try {
+      const { workerId, leaseMs } = req.body || {};
+      const ok = jobQueue.markRunning(req.params.id, workerId, leaseMs);
+      res.json({ success: true, ok });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/:id/extend", (req, res) => {
+    try {
+      const { workerId, extendMs } = req.body || {};
+      const ok = jobQueue.extendLease(req.params.id, workerId, extendMs);
+      res.json({ success: true, ok });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/:id/complete", (req, res) => {
+    try {
+      const { workerId } = req.body || {};
+      const job = jobQueue.completeJob(req.params.id, workerId);
+      res.json({ success: true, job });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/:id/fail", (req, res) => {
+    try {
+      const { workerId, reason, retryDelayMs } = req.body || {};
+      const job = jobQueue.failJob(req.params.id, workerId, reason || "Worker execution error", retryDelayMs);
+      res.json({ success: true, job });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/release-worker", (req, res) => {
+    try {
+      const { workerId } = req.body || {};
+      const released = jobQueue.releaseWorkerJobs(workerId);
+      res.json({ success: true, released });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/jobs/reclaim-stale", (_req, res) => {
+    try {
+      const result = jobQueue.reclaimStaleJobs();
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/jobs/stats", (_req, res) => {
+    res.json({ success: true, stats: jobQueue.getQueueStats() });
+  });
+  router.get("/jobs/dead-letter", (req, res) => {
+    const limit = Number(req.query.limit || 100);
+    res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
+  });
+  router.post("/jobs/:id/requeue", (req, res) => {
+    const job = jobQueue.requeueDeadLetterJob(req.params.id);
+    if (!job) {
+      return res.status(404).json({ success: false, error: "Dead-letter job not found" });
+    }
+    res.json({ success: true, job });
+  });
+  router.post("/workers/heartbeat", (req, res) => {
+    try {
+      heartbeatService.upsertHeartbeat(req.body);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/workers/stopped", (req, res) => {
+    try {
+      const { workerId } = req.body || {};
+      if (workerId) heartbeatService.markStopped(workerId);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.get("/workers/status", (_req, res) => {
+    res.json({
+      success: true,
+      heartbeats: heartbeatService.listHeartbeats(),
+      queueStats: jobQueue.getQueueStats(),
+      outboxStats: outboxService.getStats()
     });
   });
-  const broadcastWsTopic = (topic, data) => {
-    const payload = JSON.stringify({ topic, data });
-    for (const [ws, topics] of clientSubscriptions.entries()) {
-      if (ws.readyState === WebSocket2.OPEN && topics.has(topic)) {
+  router.get("/bot-ops/running", (_req, res) => {
+    const mmBots = dbMgr.query("SELECT * FROM mm_bots");
+    const volumeBots = dbMgr.query(
+      "SELECT * FROM volume_bots WHERE status = 'RUNNING' AND enabled = 1 AND emergency_stopped = 0"
+    );
+    res.json({ success: true, mmBots, volumeBots });
+  });
+  router.get("/bot-ops/mm-bots/:id/context", (req, res) => {
+    try {
+      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [req.params.id]);
+      if (!bot) return res.status(404).json({ success: false, error: "MM bot not found" });
+      const targetSymbol = String(bot.target_market_symbol || bot.target_pair || "");
+      const normalized = targetSymbol.replace("_", "/");
+      const pairRow = dbMgr.queryOne(
+        'SELECT * FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
+        [targetSymbol, normalized, targetSymbol]
+      );
+      let baseBalance = null;
+      let quoteBalance = null;
+      if (pairRow) {
+        baseBalance = ledgerService.getBalance(bot.account_id, pairRow.base_asset);
+        quoteBalance = ledgerService.getBalance(bot.account_id, pairRow.quote_asset);
+      }
+      res.json({ success: true, bot, pairRow, baseBalance, quoteBalance });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/bot-ops/mm-bots/:id/commit", async (req, res) => {
+    try {
+      const botId = req.params.id;
+      const bot = dbMgr.queryOne("SELECT * FROM mm_bots WHERE id = ?", [botId]);
+      if (!bot) return res.status(404).json({ success: false, error: "MM bot not found" });
+      const {
+        pairId,
+        accountId,
+        antiStackingActive = true,
+        dryRun = false,
+        bidOrders = [],
+        askOrders = [],
+        warning = null,
+        remainingBaseBalance = 0,
+        remainingQuoteBalance = 0
+      } = req.body || {};
+      const now = Date.now();
+      if (antiStackingActive) {
+        const existingOrders = dbMgr.query(
+          "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+          [accountId || bot.account_id, pairId]
+        );
+        for (const ord of existingOrders) {
+          try {
+            await engineManager.cancelOrder(pairId, ord.id, accountId || bot.account_id);
+          } catch {
+          }
+        }
+      }
+      if (dryRun) {
+        dbMgr.execute(
+          "UPDATE mm_bots SET last_repriced_at = ?, error_message = ?, updated_at = ? WHERE id = ?",
+          [now, warning, now, botId]
+        );
+        return res.json({ success: true, placedCount: 0, dryRun: true });
+      }
+      let placedCount = 0;
+      let totalBidPlacedValue = 0;
+      let totalAskPlacedValue = 0;
+      let lastError = warning || null;
+      for (const o of bidOrders) {
         try {
-          ws.send(payload);
+          const r = await engineManager.submitOrder(pairId, {
+            userId: accountId || bot.account_id,
+            side: "BUY",
+            orderType: "LIMIT",
+            price: Math.round(Number(o.priceAtomic)),
+            amount: Math.round(Number(o.amountAtomic))
+          });
+          if (r?.orderId) {
+            placedCount += 1;
+            totalBidPlacedValue += Number(o.notionalHuman || 0);
+          }
+        } catch (err) {
+          lastError = err?.message || "Bid order failed";
+        }
+      }
+      for (const o of askOrders) {
+        try {
+          const r = await engineManager.submitOrder(pairId, {
+            userId: accountId || bot.account_id,
+            side: "SELL",
+            orderType: "LIMIT",
+            price: Math.round(Number(o.priceAtomic)),
+            amount: Math.round(Number(o.amountAtomic))
+          });
+          if (r?.orderId) {
+            placedCount += 1;
+            totalAskPlacedValue += Number(o.notionalHuman || 0);
+          }
+        } catch (err) {
+          lastError = err?.message || "Ask order failed";
+        }
+      }
+      const activeRow = dbMgr.queryOne(
+        "SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+        [accountId || bot.account_id, pairId]
+      );
+      dbMgr.execute(
+        `UPDATE mm_bots
+         SET active_open_orders_count = ?,
+             total_bid_exposure = ?,
+             total_ask_exposure = ?,
+             current_base_inventory = ?,
+             current_quote_inventory = ?,
+             last_repriced_at = ?,
+             error_message = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [
+          activeRow ? activeRow.cnt : placedCount,
+          Math.round(totalBidPlacedValue),
+          Math.round(totalAskPlacedValue),
+          Number(remainingBaseBalance),
+          Number(remainingQuoteBalance),
+          now,
+          lastError,
+          now,
+          botId
+        ]
+      );
+      dbMgr.saveToFile();
+      res.json({ success: true, placedCount, lastError });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/bot-ops/mm-bots/:id/error", (req, res) => {
+    const { errorMessage } = req.body || {};
+    dbMgr.execute(
+      "UPDATE mm_bots SET error_message = ?, updated_at = ? WHERE id = ?",
+      [errorMessage || null, Date.now(), req.params.id]
+    );
+    res.json({ success: true });
+  });
+  router.post("/bot-ops/mm-bots/:id/cancel-orders", async (req, res) => {
+    try {
+      const { accountId, pairId } = req.body || {};
+      const worker = new MMBotWorker(
+        dbMgr,
+        ledgerService,
+        engineManager,
+        deps.marketDataProvider || new SnapshotMarketDataProvider()
+      );
+      const cancelled = await worker.cancelOrdersForBot(req.params.id, accountId, pairId);
+      dbMgr.execute(
+        "UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?",
+        [Date.now(), req.params.id]
+      );
+      dbMgr.saveToFile();
+      res.json({ success: true, cancelled });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/bot-ops/mm-bots/:id/execute", async (req, res) => {
+    try {
+      const { prices, fxRate } = req.body || {};
+      const snapshot = new SnapshotMarketDataProvider(prices, fxRate);
+      const worker = new MMBotWorker(dbMgr, ledgerService, engineManager, snapshot);
+      await worker.executeSingleBot(req.params.id);
+      dbMgr.saveToFile();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/bot-ops/volume-bots/:id/execute", async (req, res) => {
+    try {
+      const { prices, fxRate } = req.body || {};
+      const snapshot = new SnapshotMarketDataProvider(prices, fxRate);
+      const svc = new VolumeExecutionV2Service(dbMgr, ledgerService, engineManager, snapshot);
+      const bot = await svc.executeBotCycle(req.params.id);
+      outboxService.enqueue({
+        aggregateType: "VOLUME_BOT",
+        aggregateId: bot.id,
+        eventType: "VOLUME_BOT_CYCLE_EXECUTED",
+        topic: `vbot:${bot.id}`,
+        payload: { botId: bot.id, status: bot.status, executedQtyAtomic: bot.metrics.executedQtyAtomic }
+      });
+      dbMgr.saveToFile();
+      res.json({ success: true, bot });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+  router.post("/maintenance/run-cycle", (_req, res) => {
+    try {
+      const now = Date.now();
+      const reclaimed = jobQueue.reclaimStaleJobs(now);
+      const scheduleTransitions = listingService.reconcileSchedules(now);
+      const prunedJobs = jobQueue.pruneCompletedJobs(24 * 60 * 60 * 1e3, now);
+      const prunedOutbox = outboxService.prunePublished(6 * 60 * 60 * 1e3, now);
+      const prunedHeartbeats = heartbeatService.pruneStoppedHeartbeats(60 * 60 * 1e3, now);
+      const expiredSessionCutoff = now - 24 * 60 * 60 * 1e3;
+      const expiredSessions = dbMgr.queryOne(
+        "SELECT COUNT(*) as cnt FROM user_sessions WHERE expires_at < ? AND is_revoked = 1",
+        [expiredSessionCutoff]
+      );
+      if ((expiredSessions?.cnt || 0) > 0) {
+        dbMgr.execute("DELETE FROM user_sessions WHERE expires_at < ? AND is_revoked = 1", [expiredSessionCutoff]);
+      }
+      const imbalanceCheck = dbMgr.queryOne(
+        `SELECT COUNT(*) as mismatch_count FROM (
+           SELECT transaction_id,
+                  SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END) as debits,
+                  SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END) as credits
+           FROM ledger_entries
+           GROUP BY transaction_id
+           HAVING debits != credits
+         )`
+      );
+      dbMgr.saveToFile();
+      res.json({
+        success: true,
+        timestamp: now,
+        reclaimed,
+        scheduleTransitionsCount: scheduleTransitions.length,
+        prunedJobs,
+        prunedOutbox,
+        prunedHeartbeats,
+        cleanedSessions: expiredSessions?.cnt || 0,
+        ledgerImbalanceCount: imbalanceCheck?.mismatch_count || 0
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  return router;
+}
+
+// src/server/isolation/serviceClients.ts
+import WebSocket2 from "ws";
+function parseValidHttpUrl(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed.replace(/\/+$/, "");
+    }
+  } catch {
+  }
+  return "";
+}
+var InternalHttpClient = class {
+  constructor(baseUrl, callerRole, timeoutMs = 8e3) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.callerRole = callerRole;
+    this.timeoutMs = Math.max(500, timeoutMs);
+  }
+  getBaseUrl() {
+    return this.baseUrl;
+  }
+  async request(method, path3, body) {
+    const cleanPath = path3.startsWith("/") ? path3 : `/${path3}`;
+    const url = `${this.baseUrl}${cleanPath}`;
+    const headers = {
+      ...buildInternalAuthHeaders(this.callerRole, method, cleanPath, body)
+    };
+    let rawBody;
+    if (body !== void 0 && method !== "GET") {
+      headers["content-type"] = "application/json";
+      rawBody = JSON.stringify(body);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: rawBody,
+        signal: controller.signal
+      });
+      const text = await res.text();
+      let parsed = {};
+      if (text) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = { raw: text };
+        }
+      }
+      if (!res.ok) {
+        throw new Error(parsed?.error || `Internal RPC ${method} ${cleanPath} failed (${res.status})`);
+      }
+      return parsed;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+};
+var MarketDataProxyBridge = class {
+  constructor(marketDataWorkerUrl, callerRole) {
+    this.cache = /* @__PURE__ */ new Map();
+    this.fxRate = {
+      source: "BANK_INDONESIA",
+      usdtIdrRate: 16250,
+      lastUpdated: Date.now(),
+      expiresAt: Date.now() + 864e5,
+      updatedBy: "system",
+      isStale: false
+    };
+    this.feedHealth = {
+      binance: { status: "DISCONNECTED", provider: "binance", symbolsTracked: [] },
+      bybit: { status: "DISCONNECTED", provider: "bybit", symbolsTracked: [] },
+      coinGecko: { status: "IDLE" },
+      activeSymbolsCount: 0
+    };
+    this.ws = null;
+    this.syncTimer = null;
+    this.reconnectTimer = null;
+    this.stopped = false;
+    this.listeners = /* @__PURE__ */ new Set();
+    this.clearedListeners = /* @__PURE__ */ new Set();
+    this.client = new InternalHttpClient(marketDataWorkerUrl, callerRole, 4e3);
+    this.wsUrl = marketDataWorkerUrl.replace(/^http/i, "ws").replace(/\/+$/, "") + "/internal/feeds/ws";
+  }
+  getBaseUrl() {
+    return this.client.getBaseUrl();
+  }
+  onPriceUpdate(cb) {
+    this.listeners.add(cb);
+  }
+  onAggregatesCleared(cb) {
+    this.clearedListeners.add(cb);
+  }
+  start() {
+    this.stopped = false;
+    void this.syncSnapshot();
+    this.connectWs();
+    if (!this.syncTimer) {
+      this.syncTimer = setInterval(() => {
+        void this.syncSnapshot();
+      }, 3e3);
+    }
+  }
+  stop() {
+    this.stopped = true;
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.terminate();
+      } catch {
+      }
+      this.ws = null;
+    }
+  }
+  async syncSnapshot() {
+    try {
+      const data = await this.client.request("GET", "/internal/feeds/snapshot");
+      if (data.feedHealth) this.feedHealth = data.feedHealth;
+      if (data.fxRate) this.fxRate = data.fxRate;
+      if (Array.isArray(data.aggregatedPrices)) {
+        const present = /* @__PURE__ */ new Set();
+        for (const p of data.aggregatedPrices) {
+          this.cache.set(p.symbol, p);
+          present.add(p.symbol);
+        }
+        for (const sym of Array.from(this.cache.keys())) {
+          if (!present.has(sym)) {
+            this.cache.delete(sym);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  connectWs() {
+    if (this.stopped) return;
+    try {
+      const headers = buildInternalAuthHeaders("exchange-api", "GET", "/internal/feeds/ws");
+      const ws = new WebSocket2(this.wsUrl, { headers });
+      this.ws = ws;
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === "price_update" && msg.price) {
+            const agg = msg.price;
+            this.cache.set(agg.symbol, agg);
+            if (msg.feedHealth) this.feedHealth = msg.feedHealth;
+            if (msg.feedHealth?.fxRate) this.fxRate = msg.feedHealth.fxRate;
+            for (const cb of this.listeners) {
+              try {
+                cb(agg);
+              } catch {
+              }
+            }
+          } else if (msg.type === "aggregates_cleared") {
+            if (Array.isArray(msg.clearedSymbols)) {
+              for (const sym of msg.clearedSymbols) {
+                this.cache.delete(sym);
+              }
+            }
+            if (msg.feedHealth) this.feedHealth = msg.feedHealth;
+            for (const cb of this.clearedListeners) {
+              try {
+                cb({ symbols: msg.clearedSymbols || [], provider: msg.provider, timestamp: Date.now() });
+              } catch {
+              }
+            }
+          }
         } catch {
         }
+      });
+      ws.on("close", () => {
+        this.ws = null;
+        if (!this.stopped && !this.reconnectTimer) {
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            this.connectWs();
+          }, 1500);
+        }
+      });
+      ws.on("error", () => {
+      });
+    } catch {
+      if (!this.stopped && !this.reconnectTimer) {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connectWs();
+        }, 2e3);
       }
     }
-  };
-  engineManager.setBroadcastHandler(broadcastWsTopic);
-  workerSupervisor.priceAggregator.onPriceUpdate((agg) => {
-    broadcastWsTopic("mm:feeds", {
-      price: agg,
-      feedHealth: workerSupervisor.priceAggregator.getFeedHealth()
+  }
+  getAggregatedPrice(symbol) {
+    const cleanSym = symbol.toUpperCase().replace(/[-_/]/g, "");
+    return this.cache.get(cleanSym);
+  }
+  getAllAggregatedPrices() {
+    return Array.from(this.cache.values());
+  }
+  getFxRate() {
+    const isStale = Date.now() > this.fxRate.expiresAt;
+    return { ...this.fxRate, isStale };
+  }
+  async refreshUsdtFromCoinGecko(force = false) {
+    const res = await this.client.request(
+      "POST",
+      "/internal/feeds/fx-rate/refresh",
+      { force }
+    );
+    if (res.fxRate) {
+      this.fxRate = res.fxRate;
+    }
+    return this.getFxRate();
+  }
+  setFxRate(newRate, source = "MANUAL_ADMIN", updatedBy = "admin") {
+    this.fxRate = {
+      source,
+      usdtIdrRate: newRate,
+      lastUpdated: Date.now(),
+      expiresAt: Date.now() + 864e5,
+      updatedBy,
+      isStale: false
+    };
+    void this.client.request("POST", "/internal/feeds/fx-rate", { rate: newRate, source, updatedBy }).catch(() => {
     });
-    broadcastWsTopic(`price_feed:${agg.symbol}`, agg);
-  });
-  workerSupervisor.priceAggregator.onAggregatesCleared((evt) => {
-    broadcastWsTopic("mm:feeds", {
-      clearedSymbols: evt.symbols,
-      provider: evt.provider,
-      feedHealth: workerSupervisor.priceAggregator.getFeedHealth()
+  }
+  getFeedHealth() {
+    return {
+      ...this.feedHealth,
+      fxRate: this.getFxRate(),
+      activeSymbolsCount: this.cache.size,
+      bridgedFromWorker: true
+    };
+  }
+};
+var TradingEngineRpcClient = class {
+  constructor(tradingEngineUrl, callerRole) {
+    this.client = new InternalHttpClient(tradingEngineUrl, callerRole, 1e4);
+  }
+  async submitOrder(pairId, cmd) {
+    const res = await this.client.request(
+      "POST",
+      "/internal/engine/submit-order",
+      { pairId, ...cmd }
+    );
+    return res.result;
+  }
+  async cancelOrder(pairId, orderId, userId) {
+    const res = await this.client.request(
+      "POST",
+      "/internal/engine/cancel-order",
+      { pairId, orderId, userId }
+    );
+    return Boolean(res.cancelled);
+  }
+  async enqueueJob(params) {
+    return this.client.request("POST", "/internal/jobs/enqueue", params);
+  }
+  async claimJobs(workerId, limit, leaseMs, botTypes) {
+    const res = await this.client.request(
+      "POST",
+      "/internal/jobs/claim",
+      { workerId, limit, leaseMs, botTypes }
+    );
+    return res.jobs || [];
+  }
+  async markJobRunning(jobId, workerId, leaseMs) {
+    const res = await this.client.request(
+      "POST",
+      `/internal/jobs/${encodeURIComponent(jobId)}/running`,
+      { workerId, leaseMs }
+    );
+    return Boolean(res.ok);
+  }
+  async completeJob(jobId, workerId) {
+    await this.client.request("POST", `/internal/jobs/${encodeURIComponent(jobId)}/complete`, { workerId });
+  }
+  async failJob(jobId, workerId, reason, retryDelayMs) {
+    await this.client.request("POST", `/internal/jobs/${encodeURIComponent(jobId)}/fail`, {
+      workerId,
+      reason,
+      retryDelayMs
     });
-  });
-  const apiRouter = createApiRouter(
-    dbManager,
-    authService,
-    ledgerService,
-    engineManager,
-    kycService,
-    walletService,
-    apiKeyService,
-    complianceService,
-    metricsCollector
-  );
-  app.use("/api", apiRouter);
-  const existingAdmin = dbManager.queryOne("SELECT id FROM users WHERE email = ?", ["admin@silentsmile.io"]);
+  }
+  async releaseWorkerJobs(workerId) {
+    const res = await this.client.request(
+      "POST",
+      "/internal/jobs/release-worker",
+      { workerId }
+    );
+    return res.released || 0;
+  }
+  async sendHeartbeat(payload) {
+    await this.client.request("POST", "/internal/workers/heartbeat", payload);
+  }
+  async markWorkerStopped(workerId) {
+    await this.client.request("POST", "/internal/workers/stopped", { workerId });
+  }
+  async getWorkersStatus() {
+    return this.client.request("GET", "/internal/workers/status");
+  }
+  async listRunningBotsSnapshot() {
+    return this.client.request("GET", "/internal/bot-ops/running");
+  }
+  async executeRemoteMmBotTick(botId, prices, fxRate) {
+    return this.client.request("POST", `/internal/bot-ops/mm-bots/${encodeURIComponent(botId)}/execute`, {
+      prices,
+      fxRate
+    });
+  }
+  async cancelMmBotOrders(botId, accountId, pairId) {
+    const res = await this.client.request(
+      "POST",
+      `/internal/bot-ops/mm-bots/${encodeURIComponent(botId)}/cancel-orders`,
+      { accountId, pairId }
+    );
+    return res.cancelled || 0;
+  }
+  async executeRemoteVolumeBotTick(botId, prices, fxRate) {
+    return this.client.request("POST", `/internal/bot-ops/volume-bots/${encodeURIComponent(botId)}/execute`, {
+      prices,
+      fxRate
+    });
+  }
+  async runMaintenanceCycle() {
+    return this.client.request("POST", "/internal/maintenance/run-cycle", {});
+  }
+};
+
+// src/server/processes/seedDefaults.ts
+function seedDefaultAccounts(dbManager2, authService, ledgerService) {
+  const existingAdmin = dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["admin@silentsmile.io"]);
   if (!existingAdmin) {
     try {
       const admin = authService.register("admin@silentsmile.io", "AdminPass123!", "admin");
@@ -9411,11 +11415,11 @@ async function bootstrap() {
     } catch {
     }
   }
-  const existingMm = dbManager.queryOne("SELECT id FROM users WHERE id = ?", ["usr_mm_01"]);
+  const existingMm = dbManager2.queryOne("SELECT id FROM users WHERE id = ?", ["usr_mm_01"]);
   if (!existingMm) {
     try {
       const now = Date.now();
-      dbManager.execute(
+      dbManager2.execute(
         `INSERT OR IGNORE INTO users (id, email, password_hash, role, status, kyc_level, created_at, updated_at)
          VALUES ('usr_mm_01', 'mm@silentsmile.io', 'seeded_mm_hash', 'market_maker', 'active', 2, ?, ?)`,
         [now, now]
@@ -9430,7 +11434,7 @@ async function bootstrap() {
     } catch {
     }
   }
-  const existingTrader = dbManager.queryOne("SELECT id FROM users WHERE email = ?", ["trader@silentsmile.io"]);
+  const existingTrader = dbManager2.queryOne("SELECT id FROM users WHERE email = ?", ["trader@silentsmile.io"]);
   if (!existingTrader) {
     try {
       const trader = authService.register("trader@silentsmile.io", "TraderPass123!", "trader");
@@ -9440,6 +11444,141 @@ async function bootstrap() {
     } catch {
     }
   }
+}
+
+// src/server/processes/exchangeApi.ts
+function createWsGateway(server, enableViteHmr) {
+  const wss = new WebSocketServer({ noServer: true });
+  const clientSubscriptions = /* @__PURE__ */ new Map();
+  wss.on("error", (err) => {
+    console.error("[WebSocketServer] Error:", err.message);
+  });
+  server.on("upgrade", (request, socket, head) => {
+    const reqUrl = request.url || "/";
+    if (reqUrl === "/ws" || reqUrl.startsWith("/ws?")) {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    } else if (process.env.NODE_ENV === "production" || !enableViteHmr) {
+      socket.destroy();
+    }
+  });
+  wss.on("connection", (ws) => {
+    clientSubscriptions.set(ws, /* @__PURE__ */ new Set());
+    ws.on("error", (err) => console.error("[WebSocketClient] Error:", err.message));
+    ws.on("message", (message) => {
+      try {
+        const data = JSON.parse(message.toString());
+        if (data.action === "subscribe" && data.topic) {
+          clientSubscriptions.get(ws)?.add(data.topic);
+          if (ws.readyState === WebSocket3.OPEN) {
+            ws.send(JSON.stringify({ event: "subscribed", topic: data.topic }));
+          }
+        } else if (data.action === "unsubscribe" && data.topic) {
+          clientSubscriptions.get(ws)?.delete(data.topic);
+          if (ws.readyState === WebSocket3.OPEN) {
+            ws.send(JSON.stringify({ event: "unsubscribed", topic: data.topic }));
+          }
+        } else if (data.action === "ping") {
+          if (ws.readyState === WebSocket3.OPEN) {
+            ws.send(JSON.stringify({ event: "pong", timestamp: Date.now() }));
+          }
+        }
+      } catch {
+      }
+    });
+    ws.on("close", () => clientSubscriptions.delete(ws));
+  });
+  const broadcastWsTopic = (topic, data) => {
+    const payload = JSON.stringify({ topic, data });
+    for (const [ws, topics] of clientSubscriptions.entries()) {
+      if (ws.readyState === WebSocket3.OPEN && topics.has(topic)) {
+        try {
+          ws.send(payload);
+        } catch {
+        }
+      }
+    }
+  };
+  return { wss, broadcastWsTopic };
+}
+function attachEngineStreamRelay(tradingEngineUrl, broadcastWsTopic) {
+  let ws = null;
+  let timer = null;
+  let stopped = false;
+  const wsUrl = tradingEngineUrl.replace(/^http/i, "ws").replace(/\/+$/, "") + "/internal/ws";
+  const connect = () => {
+    if (stopped) return;
+    try {
+      const headers = buildInternalAuthHeaders("exchange-api", "GET", "/internal/ws");
+      ws = new WebSocket3(wsUrl, { headers });
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.topic) {
+            broadcastWsTopic(msg.topic, msg.data);
+          }
+        } catch {
+        }
+      });
+      ws.on("close", () => {
+        ws = null;
+        if (!stopped && !timer) {
+          timer = setTimeout(() => {
+            timer = null;
+            connect();
+          }, 1500);
+        }
+      });
+      ws.on("error", () => {
+      });
+    } catch {
+      if (!stopped && !timer) {
+        timer = setTimeout(() => {
+          timer = null;
+          connect();
+        }, 2e3);
+      }
+    }
+  };
+  connect();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    if (ws) {
+      try {
+        ws.terminate();
+      } catch {
+      }
+    }
+  };
+}
+function spawnIsolatedChildWorker(role, extraEnv) {
+  return new Promise((resolve) => {
+    const serverEntry = fs2.existsSync(path2.resolve(process.cwd(), "server-dist.mjs")) && process.env.npm_lifecycle_event !== "dev" ? path2.resolve(process.cwd(), "server-dist.mjs") : path2.resolve(process.cwd(), "server.ts");
+    const child = fork(serverEntry, [], {
+      env: {
+        ...process.env,
+        ...extraEnv,
+        SERVICE_ROLE: role,
+        ISOLATED_CHILD: "1"
+      },
+      stdio: "inherit"
+    });
+    const timeout = setTimeout(() => resolve({ child, readyMsg: null }), 5e3);
+    child.on("message", (msg) => {
+      if (msg && msg.type === "ready") {
+        clearTimeout(timeout);
+        resolve({ child, readyMsg: msg });
+      }
+    });
+    child.on("error", () => {
+      clearTimeout(timeout);
+      resolve({ child, readyMsg: null });
+    });
+  });
+}
+async function mountFrontendMiddleware(app, server, enableViteHmr) {
   const isProd = process.env.NODE_ENV === "production";
   if (!isProd) {
     const { createServer: createViteServer } = await import("vite");
@@ -9454,13 +11593,1176 @@ async function bootstrap() {
   } else {
     const distPath = path2.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
+    app.get("*", (req, res, next) => {
+      if (req.path.startsWith("/api") || req.path.startsWith("/internal")) {
+        next();
+        return;
+      }
       res.sendFile(path2.join(distPath, "index.html"));
     });
   }
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`[SilentSmile Exchange] Fullstack Server running on http://0.0.0.0:${PORT}`);
+}
+async function startExchangeApi() {
+  const startedAt = Date.now();
+  const workerId = process.env.WORKER_ID || `api_${process.pid}_${crypto13.randomBytes(3).toString("hex")}`;
+  const PORT = Number(process.env.PORT) || 3e3;
+  const externalTradingEngineUrl = parseValidHttpUrl(process.env.TRADING_ENGINE_URL);
+  const externalMarketDataUrl = parseValidHttpUrl(process.env.MARKET_DATA_WORKER_URL);
+  const enableViteHmr = process.env.ENABLE_HMR === "true" && process.env.DISABLE_HMR !== "true";
+  const sharedInternalSecret = getInternalServiceSecret();
+  const app = express();
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "10mb" }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use(cookieParser());
+  const server = http.createServer(app);
+  const { broadcastWsTopic } = createWsGateway(server, enableViteHmr);
+  if (externalTradingEngineUrl) {
+    const monitor = new EventLoopMonitor(20);
+    const engineRpc = new TradingEngineRpcClient(externalTradingEngineUrl, "exchange-api");
+    const marketBridge2 = new MarketDataProxyBridge(
+      externalMarketDataUrl || externalTradingEngineUrl,
+      "exchange-api"
+    );
+    marketBridge2.onPriceUpdate((agg) => {
+      broadcastWsTopic("mm:feeds", {
+        price: agg,
+        feedHealth: marketBridge2.getFeedHealth()
+      });
+      broadcastWsTopic(`price_feed:${agg.symbol}`, agg);
+    });
+    marketBridge2.onAggregatesCleared((evt) => {
+      broadcastWsTopic("mm:feeds", {
+        clearedSymbols: evt.symbols,
+        provider: evt.provider,
+        feedHealth: marketBridge2.getFeedHealth()
+      });
+    });
+    marketBridge2.start();
+    const stopEngineRelay = attachEngineStreamRelay(externalTradingEngineUrl, broadcastWsTopic);
+    const pushHeartbeat = async (status = "HEALTHY") => {
+      try {
+        const t = monitor.sample();
+        await engineRpc.sendHeartbeat({
+          workerId,
+          serviceRole: "exchange-api",
+          pid: process.pid,
+          status,
+          cpuPct: t.cpuPct,
+          eventLoopLagMs: t.eventLoopLagMeanMs,
+          eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+          memoryRssMb: t.memoryRssMb,
+          heapUsedMb: t.heapUsedMb,
+          activeJobs: 0,
+          concurrencyLimit: 1,
+          startedAt
+        });
+      } catch {
+      }
+    };
+    void pushHeartbeat("HEALTHY");
+    const hbTimer2 = setInterval(() => void pushHeartbeat("HEALTHY"), 5e3);
+    app.get("/api/health", async (_req, res) => {
+      const t = monitor.sample();
+      try {
+        const engineRes = await fetch(`${externalTradingEngineUrl.replace(/\/+$/, "")}/health`);
+        const engineHealth = await engineRes.json();
+        res.json({
+          ...engineHealth,
+          gateway: {
+            serviceRole: "exchange-api",
+            workerId,
+            pid: process.pid,
+            cpuPct: t.cpuPct,
+            eventLoopLagMs: t.eventLoopLagMeanMs,
+            memoryRssMb: t.memoryRssMb
+          }
+        });
+      } catch (err) {
+        res.status(503).json({
+          status: "DEGRADED",
+          serviceRole: "exchange-api",
+          error: `Trading engine unreachable: ${err.message}`,
+          eventLoop: { lagMeanMs: t.eventLoopLagMeanMs, lagP99Ms: t.eventLoopLagP99Ms }
+        });
+      }
+    });
+    app.get("/api/metrics", async (_req, res) => {
+      const t = monitor.sample();
+      let upstream = "";
+      try {
+        const r = await fetch(`${externalTradingEngineUrl.replace(/\/+$/, "")}/metrics`);
+        upstream = await r.text();
+      } catch {
+      }
+      res.setHeader("Content-Type", "text/plain; version=0.0.4");
+      res.send(
+        `${upstream}# HELP api_gateway_eventloop_lag_ms Exchange API event loop mean delay in ms
+# TYPE api_gateway_eventloop_lag_ms gauge
+api_gateway_eventloop_lag_ms ${t.eventLoopLagMeanMs}
+`
+      );
+    });
+    app.get("/api/mm/feeds/live", (_req, res) => {
+      res.json({
+        success: true,
+        isRunning: true,
+        feedHealth: marketBridge2.getFeedHealth(),
+        aggregatedPrices: marketBridge2.getAllAggregatedPrices()
+      });
+    });
+    app.use("/api", async (req, res) => {
+      try {
+        const targetUrl = `${externalTradingEngineUrl.replace(/\/+$/, "")}${req.originalUrl}`;
+        const forwardHeaders = {};
+        if (req.headers.authorization) forwardHeaders.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) forwardHeaders.cookie = String(req.headers.cookie);
+        if (req.headers["content-type"]) forwardHeaders["content-type"] = String(req.headers["content-type"]);
+        if (req.headers["x-forwarded-proto"]) forwardHeaders["x-forwarded-proto"] = String(req.headers["x-forwarded-proto"]);
+        if (req.ip) forwardHeaders["x-forwarded-for"] = req.ip;
+        const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
+        const upstreamRes = await fetch(targetUrl, {
+          method: req.method,
+          headers: forwardHeaders,
+          body: hasBody && req.body !== void 0 ? JSON.stringify(req.body) : void 0
+        });
+        const setCookieHeader = upstreamRes.headers.get("set-cookie");
+        if (setCookieHeader) {
+          res.setHeader("set-cookie", setCookieHeader);
+        }
+        const contentType = upstreamRes.headers.get("content-type") || "application/json";
+        res.setHeader("content-type", contentType);
+        const bodyText = await upstreamRes.text();
+        res.status(upstreamRes.status).send(bodyText);
+      } catch (err) {
+        res.status(502).json({ success: false, error: `Trading engine proxy error: ${err.message}` });
+      }
+    });
+    await mountFrontendMiddleware(app, server, enableViteHmr);
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`[ExchangeAPI] Isolated API Edge running on http://0.0.0.0:${PORT} -> Engine(${externalTradingEngineUrl})`);
+    });
+    const shutdown = async () => {
+      clearInterval(hbTimer2);
+      stopEngineRelay();
+      marketBridge2.stop();
+      monitor.stop();
+      await engineRpc.markWorkerStopped(workerId).catch(() => {
+      });
+      server.close(() => process.exit(0));
+    };
+    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => void shutdown());
+    return;
+  }
+  await dbManager.initialize();
+  await runMigrations(dbManager);
+  const authService = new AuthService(dbManager);
+  const ledgerService = new LedgerService(dbManager);
+  const kycService = new KycService(dbManager);
+  const walletService = new WalletService(dbManager, ledgerService, kycService);
+  const apiKeyService = new ApiKeyService(dbManager);
+  const complianceService = new ComplianceService(dbManager);
+  const metricsCollector = new MetricsCollector(dbManager, "exchange-api");
+  const engineManager = EngineManager.getInstance(dbManager, ledgerService);
+  await engineManager.initialize();
+  seedDefaultAccounts(dbManager, authService, ledgerService);
+  const jobQueue = new BotJobQueueService(dbManager);
+  const heartbeatService = new WorkerHeartbeatService(dbManager);
+  const outboxService = new OutboxService(dbManager);
+  engineManager.setBroadcastHandler(broadcastWsTopic);
+  const spawnWorkers = process.env.SPAWN_ISOLATED_WORKERS !== "false";
+  const childProcesses = [];
+  let marketBridge;
+  if (spawnWorkers) {
+    const mdPort = process.env.MARKET_DATA_PORT ? String(process.env.MARKET_DATA_PORT) : "0";
+    const localEngineUrl = `http://127.0.0.1:${PORT}`;
+    const mdSpawn = await spawnIsolatedChildWorker("market-data-worker", {
+      INTERNAL_SERVICE_SECRET: sharedInternalSecret,
+      TRADING_ENGINE_URL: localEngineUrl,
+      MARKET_DATA_PORT: mdPort
+    });
+    childProcesses.push(mdSpawn.child);
+    const mdUrl = mdSpawn.readyMsg?.url || `http://127.0.0.1:${process.env.MARKET_DATA_PORT || 3002}`;
+    marketBridge = new MarketDataProxyBridge(mdUrl, "exchange-api");
+    marketBridge.onPriceUpdate((agg) => {
+      broadcastWsTopic("mm:feeds", {
+        price: agg,
+        feedHealth: marketBridge.getFeedHealth()
+      });
+      broadcastWsTopic(`price_feed:${agg.symbol}`, agg);
+    });
+    marketBridge.onAggregatesCleared((evt) => {
+      broadcastWsTopic("mm:feeds", {
+        clearedSymbols: evt.symbols,
+        provider: evt.provider,
+        feedHealth: marketBridge.getFeedHealth()
+      });
+    });
+    app.use(
+      "/internal",
+      createInternalRouter({
+        dbMgr: dbManager,
+        ledgerService,
+        engineManager,
+        jobQueue,
+        heartbeatService,
+        outboxService,
+        marketDataProvider: marketBridge
+      })
+    );
+  } else {
+    app.use(
+      "/internal",
+      createInternalRouter({
+        dbMgr: dbManager,
+        ledgerService,
+        engineManager,
+        jobQueue,
+        heartbeatService,
+        outboxService
+      })
+    );
+  }
+  app.use(
+    "/api",
+    createApiRouter(
+      dbManager,
+      authService,
+      ledgerService,
+      engineManager,
+      kycService,
+      walletService,
+      apiKeyService,
+      complianceService,
+      metricsCollector,
+      {
+        marketDataProvider: marketBridge,
+        jobQueue,
+        heartbeatService,
+        outboxService
+      }
+    )
+  );
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ success: false, error: "API endpoint not found" });
   });
+  await mountFrontendMiddleware(app, server, enableViteHmr);
+  const pushApiHeartbeat = () => {
+    try {
+      const t = metricsCollector.getTelemetrySnapshot();
+      heartbeatService.upsertHeartbeat({
+        workerId,
+        serviceRole: "exchange-api",
+        status: "HEALTHY",
+        cpuPct: t.cpuPct,
+        eventLoopLagMs: t.eventLoopLagMeanMs,
+        eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+        memoryRssMb: t.memoryRssMb,
+        heapUsedMb: t.heapUsedMb,
+        activeJobs: 0,
+        concurrencyLimit: 1,
+        startedAt
+      });
+    } catch {
+    }
+  };
+  pushApiHeartbeat();
+  const hbTimer = setInterval(pushApiHeartbeat, 5e3);
+  await new Promise((resolve) => {
+    server.listen(PORT, "0.0.0.0", () => resolve());
+  });
+  console.log(`[SilentSmile Exchange] Exchange API running on http://0.0.0.0:${PORT} (workers isolated=${spawnWorkers})`);
+  if (spawnWorkers && marketBridge) {
+    marketBridge.start();
+    const localEngineUrl = `http://127.0.0.1:${PORT}`;
+    const mdWorkerUrl = marketBridge.getBaseUrl();
+    const [botSpawn, maintSpawn] = await Promise.all([
+      spawnIsolatedChildWorker("bot-worker", {
+        INTERNAL_SERVICE_SECRET: sharedInternalSecret,
+        TRADING_ENGINE_URL: localEngineUrl,
+        MARKET_DATA_WORKER_URL: mdWorkerUrl,
+        BOT_WORKER_PORT: "0"
+      }),
+      spawnIsolatedChildWorker("maintenance-worker", {
+        INTERNAL_SERVICE_SECRET: sharedInternalSecret,
+        TRADING_ENGINE_URL: localEngineUrl,
+        MAINTENANCE_PORT: "0"
+      })
+    ]);
+    childProcesses.push(botSpawn.child, maintSpawn.child);
+  }
+  const cleanupChildren = () => {
+    clearInterval(hbTimer);
+    marketBridge?.stop();
+    for (const c of childProcesses) {
+      if (!c.killed) {
+        try {
+          c.kill("SIGTERM");
+        } catch {
+        }
+      }
+    }
+  };
+  process.on("exit", cleanupChildren);
+  process.on("SIGTERM", () => {
+    cleanupChildren();
+    heartbeatService.markStopped(workerId);
+    server.close(() => process.exit(0));
+  });
+  process.on("SIGINT", () => {
+    cleanupChildren();
+    heartbeatService.markStopped(workerId);
+    server.close(() => process.exit(0));
+  });
+}
+
+// src/server/processes/tradingEngine.ts
+import "dotenv/config";
+import express2 from "express";
+import http2 from "node:http";
+import crypto14 from "node:crypto";
+import cookieParser2 from "cookie-parser";
+import { WebSocketServer as WebSocketServer2, WebSocket as WebSocket4 } from "ws";
+async function startTradingEngine(options) {
+  const startedAt = Date.now();
+  const workerId = process.env.WORKER_ID || `engine_${process.pid}_${crypto14.randomBytes(3).toString("hex")}`;
+  const PORT = options?.port ?? Number(process.env.TRADING_ENGINE_PORT ?? process.env.PORT ?? 3001);
+  const marketDataUrl = parseValidHttpUrl(process.env.MARKET_DATA_WORKER_URL);
+  const app = express2();
+  app.set("trust proxy", 1);
+  app.use(express2.json({ limit: "10mb" }));
+  app.use(express2.urlencoded({ extended: true }));
+  app.use(cookieParser2());
+  await dbManager.initialize();
+  await runMigrations(dbManager);
+  const authService = new AuthService(dbManager);
+  const ledgerService = new LedgerService(dbManager);
+  const kycService = new KycService(dbManager);
+  const walletService = new WalletService(dbManager, ledgerService, kycService);
+  const apiKeyService = new ApiKeyService(dbManager);
+  const complianceService = new ComplianceService(dbManager);
+  const metricsCollector = new MetricsCollector(dbManager, "trading-engine");
+  const engineManager = EngineManager.getInstance(dbManager, ledgerService);
+  await engineManager.initialize();
+  seedDefaultAccounts(dbManager, authService, ledgerService);
+  const jobQueue = new BotJobQueueService(dbManager);
+  const heartbeatService = new WorkerHeartbeatService(dbManager);
+  const outboxService = new OutboxService(dbManager);
+  let marketBridge;
+  if (marketDataUrl) {
+    marketBridge = new MarketDataProxyBridge(marketDataUrl, "trading-engine");
+    marketBridge.start();
+  }
+  const server = http2.createServer(app);
+  const internalWss = new WebSocketServer2({ noServer: true });
+  const internalClients = /* @__PURE__ */ new Set();
+  server.on("upgrade", (request, socket, head) => {
+    const reqUrl = request.url || "/";
+    if (!reqUrl.startsWith("/internal/ws")) {
+      socket.destroy();
+      return;
+    }
+    const role = String(request.headers["x-internal-service-role"] || "");
+    const timestamp = String(request.headers["x-internal-timestamp"] || "");
+    const signature = String(request.headers["x-internal-signature"] || "");
+    const ok = Boolean(role && timestamp && signature) && verifyInternalSignature({
+      role,
+      timestamp,
+      method: "GET",
+      urlPath: reqUrl,
+      bodyStr: "",
+      signature
+    });
+    if (!ok) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    internalWss.handleUpgrade(request, socket, head, (ws) => {
+      internalClients.add(ws);
+      ws.on("close", () => internalClients.delete(ws));
+      ws.on("error", () => internalClients.delete(ws));
+    });
+  });
+  engineManager.setBroadcastHandler((topic, data) => {
+    if (internalClients.size === 0) return;
+    const raw = JSON.stringify({ topic, data });
+    for (const ws of internalClients) {
+      if (ws.readyState === WebSocket4.OPEN) {
+        try {
+          ws.send(raw);
+        } catch {
+        }
+      }
+    }
+  });
+  app.get("/health", (_req, res) => res.json(metricsCollector.getHealth()));
+  app.get("/metrics", (_req, res) => {
+    res.setHeader("Content-Type", "text/plain; version=0.0.4");
+    res.send(metricsCollector.getPrometheusMetrics());
+  });
+  app.use(
+    "/internal",
+    createInternalRouter({
+      dbMgr: dbManager,
+      ledgerService,
+      engineManager,
+      jobQueue,
+      heartbeatService,
+      outboxService,
+      marketDataProvider: marketBridge
+    })
+  );
+  app.use(
+    "/api",
+    createApiRouter(
+      dbManager,
+      authService,
+      ledgerService,
+      engineManager,
+      kycService,
+      walletService,
+      apiKeyService,
+      complianceService,
+      metricsCollector,
+      {
+        marketDataProvider: marketBridge,
+        jobQueue,
+        heartbeatService,
+        outboxService
+      }
+    )
+  );
+  const pushHeartbeat = (status = "HEALTHY") => {
+    try {
+      const t = metricsCollector.getTelemetrySnapshot();
+      heartbeatService.upsertHeartbeat({
+        workerId,
+        serviceRole: "trading-engine",
+        status,
+        cpuPct: t.cpuPct,
+        eventLoopLagMs: t.eventLoopLagMeanMs,
+        eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+        memoryRssMb: t.memoryRssMb,
+        heapUsedMb: t.heapUsedMb,
+        activeJobs: 0,
+        concurrencyLimit: 1,
+        startedAt
+      });
+    } catch {
+    }
+  };
+  pushHeartbeat("HEALTHY");
+  const heartbeatTimer = setInterval(() => pushHeartbeat("HEALTHY"), 5e3);
+  await new Promise((resolve) => {
+    server.listen(PORT, "0.0.0.0", () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+  console.log(`[TradingEngine] Authoritative engine running on http://0.0.0.0:${actualPort}`);
+  const stop = async () => {
+    clearInterval(heartbeatTimer);
+    heartbeatService.markStopped(workerId);
+    marketBridge?.stop();
+    for (const ws of internalClients) {
+      try {
+        ws.terminate();
+      } catch {
+      }
+    }
+    internalClients.clear();
+    dbManager.saveToFile();
+    await new Promise((resolve) => server.close(() => resolve()));
+  };
+  return { port: actualPort, stop };
+}
+var isDirectMain = process.argv[1] && process.argv[1].endsWith("tradingEngine.ts");
+if (isDirectMain) {
+  let handle = null;
+  startTradingEngine().then((h) => {
+    handle = h;
+  }).catch((err) => {
+    console.error("[TradingEngine] Fatal startup error:", err);
+    process.exit(1);
+  });
+  const shutdown = async () => {
+    if (handle) await handle.stop();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+// src/server/processes/botWorker.ts
+import "dotenv/config";
+import express3 from "express";
+import http3 from "node:http";
+import crypto15 from "node:crypto";
+function parseJsonSafe(val) {
+  if (!val) return {};
+  if (typeof val === "object") return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return {};
+  }
+}
+async function startBotWorker(options) {
+  const startedAt = Date.now();
+  const workerId = process.env.WORKER_ID || `botw_${process.pid}_${crypto15.randomBytes(3).toString("hex")}`;
+  const requestedPort = options?.port ?? Number(process.env.BOT_WORKER_PORT ?? process.env.PORT ?? 3003);
+  const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL) || "http://127.0.0.1:3000";
+  const marketDataUrl = parseValidHttpUrl(options?.marketDataWorkerUrl || process.env.MARKET_DATA_WORKER_URL) || "http://127.0.0.1:3002";
+  const concurrencyLimit = Math.max(1, options?.concurrencyLimit ?? Number(process.env.BOT_WORKER_CONCURRENCY || 4));
+  const pollIntervalMs = Math.max(250, options?.pollIntervalMs ?? Number(process.env.BOT_POLL_INTERVAL_MS || 500));
+  const leaseMs = Math.max(5e3, Number(process.env.BOT_JOB_LEASE_MS || 15e3));
+  const monitor = new EventLoopMonitor(20);
+  const engineRpc = new TradingEngineRpcClient(tradingEngineUrl, "bot-worker");
+  const engineHttp = new InternalHttpClient(tradingEngineUrl, "bot-worker", 1e4);
+  const marketBridge = new MarketDataProxyBridge(marketDataUrl, "bot-worker");
+  marketBridge.start();
+  let isDraining = false;
+  const activeJobPromises = /* @__PURE__ */ new Set();
+  const mmLastRunTimes = /* @__PURE__ */ new Map();
+  const processMmBotJob = async (job) => {
+    const ctx = await engineHttp.request("GET", `/internal/bot-ops/mm-bots/${encodeURIComponent(job.bot_id)}/context`);
+    const row = ctx.bot;
+    if (!row || row.status !== "RUNNING") return;
+    const bot = {
+      id: row.id,
+      name: row.name,
+      strategy: row.strategy,
+      accountId: row.account_id,
+      apiKeyId: row.api_key_id,
+      targetMarketSymbol: row.target_market_symbol || row.target_pair,
+      mapping: parseJsonSafe(row.mapping_config_json || row.mapping_config),
+      depthConfig: parseJsonSafe(row.depth_config_json || row.depth_config),
+      riskProfile: parseJsonSafe(row.risk_profile_json || row.risk_profile),
+      status: row.status,
+      dryRun: Boolean(row.dry_run),
+      minRepriceIntervalMs: row.min_reprice_interval_ms ?? 2e3,
+      minPriceChangeBps: row.min_price_change_bps ?? 10,
+      targetSpreadBps: row.target_spread_bps ?? 20,
+      activeOpenOrdersCount: row.active_open_orders_count ?? 0,
+      totalBidExposure: row.total_bid_exposure ?? 0,
+      totalAskExposure: row.total_ask_exposure ?? 0,
+      currentBaseInventory: row.current_base_inventory ?? 0,
+      currentQuoteInventory: row.current_quote_inventory ?? 0,
+      realizedPnl: row.realized_pnl ?? 0,
+      unrealizedPnl: row.unrealized_pnl ?? 0,
+      dailyTurnover: row.daily_turnover ?? 0,
+      version: row.version || 1,
+      createdBy: row.created_by || "admin",
+      createdAt: row.created_at || Date.now(),
+      updatedAt: row.updated_at || Date.now()
+    };
+    if (bot.riskProfile?.killSwitchActive) {
+      if (ctx.pairRow) {
+        await engineRpc.cancelMmBotOrders(bot.id, bot.accountId, ctx.pairRow.id);
+      }
+      return;
+    }
+    const now = Date.now();
+    const lastRun = mmLastRunTimes.get(bot.id) || 0;
+    const minDelay = Math.max(0, bot.depthConfig?.delayMinMs ?? bot.minRepriceIntervalMs ?? 1500);
+    const maxDelay = Math.max(minDelay, bot.depthConfig?.delayMaxMs ?? Math.max(minDelay, 4e3));
+    const randomizedDelay = maxDelay > minDelay ? minDelay + Math.floor(Math.random() * (maxDelay - minDelay)) : minDelay;
+    if (lastRun > 0 && now - lastRun < randomizedDelay) {
+      return;
+    }
+    mmLastRunTimes.set(bot.id, now);
+    const refSymbol = bot.mapping?.referenceMarketSymbol || "BTCUSDT";
+    const refProvider = bot.mapping?.referenceProvider || "aggregated";
+    const refAgg = marketBridge.getAggregatedPrice(refSymbol);
+    const refCurrent = resolveReferencePriceFromAggregate(refAgg, refProvider);
+    if (!refAgg || refCurrent <= 0) {
+      await engineHttp.request("POST", `/internal/bot-ops/mm-bots/${encodeURIComponent(bot.id)}/error`, {
+        errorMessage: `Waiting for live ${refProvider} WS feed (${refSymbol})`
+      });
+      return;
+    }
+    const pairRow = ctx.pairRow;
+    if (!pairRow || !pairRow.is_active) {
+      await engineHttp.request("POST", `/internal/bot-ops/mm-bots/${encodeURIComponent(bot.id)}/error`, {
+        errorMessage: `Market pair ${bot.targetMarketSymbol} inactive or missing`
+      });
+      return;
+    }
+    const fxRate = marketBridge.getFxRate();
+    const basePrec = pairRow.base_precision !== void 0 && pairRow.base_precision !== null ? Number(pairRow.base_precision) : 8;
+    const quotePrec = pairRow.quote_precision !== void 0 && pairRow.quote_precision !== null ? Number(pairRow.quote_precision) : 0;
+    let remainingBaseBalance = (ctx.baseBalance?.available || 0) / Math.pow(10, basePrec);
+    let remainingQuoteBalance = (ctx.quoteBalance?.available || 0) / Math.pow(10, quotePrec);
+    const maxInventoryBase = bot.riskProfile?.maxInventoryBase ?? 1e3;
+    const ladder = buildQuantBotLadder({
+      bot,
+      refCurrent,
+      fxRateIdr: fxRate.usdtIdrRate || 16250,
+      pairLastPrice: pairRow.last_price || 1e9,
+      amountDecimals: basePrec,
+      priceDecimals: quotePrec,
+      deterministic: false
+    });
+    const bidOrders = [];
+    const askOrders = [];
+    let warning = ladder.warning || null;
+    if (!bot.dryRun) {
+      for (const bidLevel of ladder.bidLevels) {
+        if (remainingBaseBalance >= maxInventoryBase) break;
+        const orderValue = bidLevel.price * bidLevel.quantity;
+        if (orderValue > remainingQuoteBalance) {
+          warning = `Insufficient ${pairRow.quote_asset} balance for Bid L${bidLevel.level}`;
+          break;
+        }
+        const atomicAmount = Math.round(bidLevel.quantity * Math.pow(10, basePrec));
+        if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+        bidOrders.push({
+          priceAtomic: Math.round(bidLevel.price * Math.pow(10, quotePrec)),
+          amountAtomic: atomicAmount,
+          notionalHuman: orderValue
+        });
+        remainingQuoteBalance -= orderValue;
+      }
+      for (const askLevel of ladder.askLevels) {
+        if (askLevel.quantity > remainingBaseBalance) {
+          warning = `Insufficient ${pairRow.base_asset} balance for Ask L${askLevel.level}`;
+          break;
+        }
+        const atomicAmount = Math.round(askLevel.quantity * Math.pow(10, basePrec));
+        if (atomicAmount < (pairRow.min_order_size || 1)) continue;
+        askOrders.push({
+          priceAtomic: Math.round(askLevel.price * Math.pow(10, quotePrec)),
+          amountAtomic: atomicAmount,
+          notionalHuman: askLevel.price * askLevel.quantity
+        });
+        remainingBaseBalance -= askLevel.quantity;
+      }
+    }
+    await engineHttp.request("POST", `/internal/bot-ops/mm-bots/${encodeURIComponent(bot.id)}/commit`, {
+      pairId: pairRow.id,
+      accountId: bot.accountId,
+      antiStackingActive: bot.riskProfile?.antiStackingActive ?? true,
+      dryRun: bot.dryRun,
+      bidOrders,
+      askOrders,
+      warning,
+      remainingBaseBalance,
+      remainingQuoteBalance
+    });
+  };
+  const processJob = async (job) => {
+    try {
+      const ok = await engineRpc.markJobRunning(job.id, workerId, leaseMs);
+      if (!ok) return;
+      if (job.bot_type === "MM_BOT_TICK") {
+        await processMmBotJob(job);
+      } else if (job.bot_type === "VOLUME_BOT_TICK") {
+        await engineRpc.executeRemoteVolumeBotTick(
+          job.bot_id,
+          marketBridge.getAllAggregatedPrices(),
+          marketBridge.getFxRate()
+        );
+      }
+      await engineRpc.completeJob(job.id, workerId);
+    } catch (err) {
+      await engineRpc.failJob(job.id, workerId, err?.message || "Bot job failed", 1e3).catch(() => {
+      });
+    }
+  };
+  const enqueueScheduledBotTicks = async () => {
+    if (isDraining) return;
+    try {
+      const snapshot = await engineRpc.listRunningBotsSnapshot();
+      const now = Date.now();
+      const tickBucket = Math.floor(now / 1e3);
+      for (const mmBot of snapshot.mmBots || []) {
+        if (mmBot.status === "RUNNING" || (mmBot.active_open_orders_count || 0) > 0) {
+          await engineRpc.enqueueJob({
+            botId: mmBot.id,
+            botType: "MM_BOT_TICK",
+            userId: mmBot.account_id || "usr_mm_01",
+            idempotencyKey: `mm_tick_${mmBot.id}_${tickBucket}`,
+            priority: 50,
+            maxRetries: 2
+          }).catch(() => {
+          });
+        }
+      }
+      for (const vBot of snapshot.volumeBots || []) {
+        const checkpoint = parseJsonSafe(vBot.checkpoint_json);
+        if ((checkpoint.nextScheduledAt || 0) > now || (checkpoint.cooldownUntil || 0) > now) {
+          continue;
+        }
+        await engineRpc.enqueueJob({
+          botId: vBot.id,
+          botType: "VOLUME_BOT_TICK",
+          userId: vBot.account_id,
+          environment: vBot.environment,
+          idempotencyKey: `vbot_tick_${vBot.id}_${tickBucket}`,
+          priority: 40,
+          maxRetries: 3
+        }).catch(() => {
+        });
+      }
+    } catch {
+    }
+  };
+  const pollAndExecute = async () => {
+    if (isDraining) return;
+    const availableSlots = concurrencyLimit - activeJobPromises.size;
+    if (availableSlots <= 0) return;
+    try {
+      const jobs = await engineRpc.claimJobs(workerId, availableSlots, leaseMs, ["MM_BOT_TICK", "VOLUME_BOT_TICK"]);
+      for (const job of jobs) {
+        if (isDraining) {
+          await engineRpc.releaseWorkerJobs(workerId).catch(() => {
+          });
+          break;
+        }
+        const p = processJob(job).finally(() => {
+          activeJobPromises.delete(p);
+        });
+        activeJobPromises.add(p);
+      }
+    } catch {
+    }
+  };
+  const schedulerInterval = setInterval(() => {
+    void enqueueScheduledBotTicks();
+  }, 1e3);
+  const consumerInterval = setInterval(() => {
+    void pollAndExecute();
+  }, pollIntervalMs);
+  const pushHeartbeat = async (status = "HEALTHY") => {
+    try {
+      const t = monitor.sample();
+      await engineRpc.sendHeartbeat({
+        workerId,
+        serviceRole: "bot-worker",
+        pid: process.pid,
+        status,
+        cpuPct: t.cpuPct,
+        eventLoopLagMs: t.eventLoopLagMeanMs,
+        eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+        memoryRssMb: t.memoryRssMb,
+        heapUsedMb: t.heapUsedMb,
+        activeJobs: activeJobPromises.size,
+        concurrencyLimit,
+        startedAt
+      });
+    } catch {
+    }
+  };
+  void pushHeartbeat("HEALTHY");
+  const heartbeatInterval = setInterval(() => {
+    void pushHeartbeat(isDraining ? "DRAINING" : "HEALTHY");
+  }, 5e3);
+  const app = express3();
+  app.get("/health", (_req, res) => {
+    const t = monitor.sample();
+    res.json({
+      status: isDraining ? "DRAINING" : "UP",
+      serviceRole: "bot-worker",
+      workerId,
+      pid: process.pid,
+      activeJobs: activeJobPromises.size,
+      concurrencyLimit,
+      cpuPct: t.cpuPct,
+      eventLoopLagMs: t.eventLoopLagMeanMs,
+      memoryRssMb: t.memoryRssMb
+    });
+  });
+  const server = http3.createServer(app);
+  await new Promise((resolve) => {
+    server.listen(requestedPort, "0.0.0.0", () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  console.log(
+    `[BotWorker] Isolated bot-worker (${workerId}) running with concurrency=${concurrencyLimit}, health on :${actualPort}`
+  );
+  if (typeof process.send === "function") {
+    process.send({ type: "ready", role: "bot-worker", workerId, port: actualPort });
+  }
+  const stop = async () => {
+    isDraining = true;
+    clearInterval(schedulerInterval);
+    clearInterval(consumerInterval);
+    clearInterval(heartbeatInterval);
+    await pushHeartbeat("DRAINING");
+    if (activeJobPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled(Array.from(activeJobPromises)),
+        new Promise((resolve) => setTimeout(resolve, 1e4))
+      ]);
+    }
+    await engineRpc.releaseWorkerJobs(workerId).catch(() => {
+    });
+    await engineRpc.markWorkerStopped(workerId).catch(() => {
+    });
+    marketBridge.stop();
+    monitor.stop();
+    await new Promise((resolve) => server.close(() => resolve()));
+  };
+  return { workerId, port: actualPort, stop };
+}
+var isDirectMain2 = process.argv[1] && process.argv[1].endsWith("botWorker.ts");
+if (isDirectMain2) {
+  let handle = null;
+  startBotWorker().then((h) => {
+    handle = h;
+  }).catch((err) => {
+    console.error("[BotWorker] Fatal startup error:", err);
+    process.exit(1);
+  });
+  const shutdown = async () => {
+    if (handle) await handle.stop();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+// src/server/processes/marketDataWorker.ts
+import "dotenv/config";
+import express4 from "express";
+import http4 from "node:http";
+import crypto16 from "node:crypto";
+import { WebSocketServer as WebSocketServer3, WebSocket as WebSocket5 } from "ws";
+async function startMarketDataWorker(options) {
+  const startedAt = Date.now();
+  const workerId = process.env.WORKER_ID || `mdw_${process.pid}_${crypto16.randomBytes(3).toString("hex")}`;
+  const requestedPort = options?.port ?? Number(process.env.MARKET_DATA_PORT ?? process.env.PORT ?? 3002);
+  const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL);
+  const monitor = new EventLoopMonitor(20);
+  const binanceHandler = new BinanceWsHandler();
+  const bybitHandler = new BybitWsHandler();
+  const priceAggregator = new PriceAggregatorWorker(binanceHandler, bybitHandler);
+  priceAggregator.start();
+  const app = express4();
+  app.use(express4.json({ limit: "1mb" }));
+  app.get("/health", (_req, res) => {
+    const t = monitor.sample();
+    res.json({
+      status: "UP",
+      serviceRole: "market-data-worker",
+      workerId,
+      pid: process.pid,
+      cpuPct: t.cpuPct,
+      eventLoopLagMs: t.eventLoopLagMeanMs,
+      memoryRssMb: t.memoryRssMb,
+      feedHealth: priceAggregator.getFeedHealth()
+    });
+  });
+  const internalRouter = express4.Router();
+  internalRouter.use(requireInternalAuth);
+  internalRouter.get("/snapshot", (_req, res) => {
+    res.json({
+      success: true,
+      feedHealth: priceAggregator.getFeedHealth(),
+      aggregatedPrices: priceAggregator.getAllAggregatedPrices(),
+      fxRate: priceAggregator.getFxRate()
+    });
+  });
+  internalRouter.get("/price/:symbol", (req, res) => {
+    const sym = decodeURIComponent(req.params.symbol);
+    const price = priceAggregator.getAggregatedPrice(sym);
+    res.json({ success: true, price: price || null });
+  });
+  internalRouter.post("/fx-rate/refresh", async (req, res) => {
+    try {
+      const fxRate = await priceAggregator.refreshUsdtFromCoinGecko(Boolean(req.body?.force));
+      res.json({ success: true, fxRate });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+  internalRouter.post("/fx-rate", (req, res) => {
+    const { rate, source, updatedBy } = req.body || {};
+    priceAggregator.setFxRate(Number(rate), source || "MANUAL_ADMIN", updatedBy || "admin");
+    res.json({ success: true, fxRate: priceAggregator.getFxRate() });
+  });
+  app.use("/internal/feeds", internalRouter);
+  const server = http4.createServer(app);
+  const wss = new WebSocketServer3({ noServer: true });
+  const clients = /* @__PURE__ */ new Set();
+  server.on("upgrade", (request, socket, head) => {
+    const reqUrl = request.url || "/";
+    if (!reqUrl.startsWith("/internal/feeds/ws")) {
+      socket.destroy();
+      return;
+    }
+    const role = String(request.headers["x-internal-service-role"] || "");
+    const timestamp = String(request.headers["x-internal-timestamp"] || "");
+    const signature = String(request.headers["x-internal-signature"] || "");
+    const ok = Boolean(role && timestamp && signature) && verifyInternalSignature({
+      role,
+      timestamp,
+      method: "GET",
+      urlPath: reqUrl,
+      bodyStr: "",
+      signature
+    });
+    if (!ok) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      clients.add(ws);
+      ws.on("close", () => clients.delete(ws));
+      ws.on("error", () => clients.delete(ws));
+    });
+  });
+  const broadcastInternal = (payload) => {
+    if (clients.size === 0) return;
+    const raw = JSON.stringify(payload);
+    for (const ws of clients) {
+      if (ws.readyState === WebSocket5.OPEN) {
+        try {
+          ws.send(raw);
+        } catch {
+        }
+      }
+    }
+  };
+  priceAggregator.onPriceUpdate((agg) => {
+    broadcastInternal({
+      type: "price_update",
+      price: agg,
+      feedHealth: priceAggregator.getFeedHealth()
+    });
+  });
+  priceAggregator.onAggregatesCleared((evt) => {
+    broadcastInternal({
+      type: "aggregates_cleared",
+      clearedSymbols: evt.symbols,
+      provider: evt.provider,
+      feedHealth: priceAggregator.getFeedHealth()
+    });
+  });
+  const engineHttp = tradingEngineUrl ? new InternalHttpClient(tradingEngineUrl, "market-data-worker", 3e3) : null;
+  let heartbeatTimer = null;
+  if (engineHttp) {
+    const pushHeartbeat = async (status = "HEALTHY") => {
+      try {
+        const t = monitor.sample();
+        await engineHttp.request("POST", "/internal/workers/heartbeat", {
+          workerId,
+          serviceRole: "market-data-worker",
+          pid: process.pid,
+          status,
+          cpuPct: t.cpuPct,
+          eventLoopLagMs: t.eventLoopLagMeanMs,
+          eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+          memoryRssMb: t.memoryRssMb,
+          heapUsedMb: t.heapUsedMb,
+          activeJobs: priceAggregator.getAllAggregatedPrices().length,
+          concurrencyLimit: 1,
+          startedAt,
+          meta: { feedHealth: priceAggregator.getFeedHealth() }
+        });
+      } catch {
+      }
+    };
+    void pushHeartbeat("HEALTHY");
+    heartbeatTimer = setInterval(() => void pushHeartbeat("HEALTHY"), 5e3);
+  }
+  await new Promise((resolve) => {
+    server.listen(requestedPort, "0.0.0.0", () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  const url = `http://127.0.0.1:${actualPort}`;
+  console.log(`[MarketDataWorker] Isolated worker (${workerId}) listening on ${url}`);
+  if (typeof process.send === "function") {
+    process.send({ type: "ready", role: "market-data-worker", port: actualPort, url });
+  }
+  const stop = async () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    priceAggregator.stop();
+    monitor.stop();
+    if (engineHttp) {
+      try {
+        await engineHttp.request("POST", "/internal/workers/stopped", { workerId });
+      } catch {
+      }
+    }
+    for (const ws of clients) {
+      try {
+        ws.terminate();
+      } catch {
+      }
+    }
+    clients.clear();
+    await new Promise((resolve) => server.close(() => resolve()));
+  };
+  return { port: actualPort, url, stop };
+}
+var isDirectMain3 = process.argv[1] && process.argv[1].endsWith("marketDataWorker.ts");
+if (isDirectMain3) {
+  let handle = null;
+  startMarketDataWorker().then((h) => {
+    handle = h;
+  }).catch((err) => {
+    console.error("[MarketDataWorker] Fatal startup error:", err);
+    process.exit(1);
+  });
+  const shutdown = async () => {
+    if (handle) await handle.stop();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+// src/server/processes/maintenanceWorker.ts
+import "dotenv/config";
+import express5 from "express";
+import http5 from "node:http";
+import crypto17 from "node:crypto";
+async function startMaintenanceWorker(options) {
+  const startedAt = Date.now();
+  const workerId = process.env.WORKER_ID || `maint_${process.pid}_${crypto17.randomBytes(3).toString("hex")}`;
+  const requestedPort = options?.port ?? Number(process.env.MAINTENANCE_PORT ?? process.env.PORT ?? 3004);
+  const tradingEngineUrl = parseValidHttpUrl(options?.tradingEngineUrl || process.env.TRADING_ENGINE_URL) || "http://127.0.0.1:3000";
+  const intervalMs = Math.max(1e3, options?.intervalMs ?? Number(process.env.MAINTENANCE_INTERVAL_MS || 5e3));
+  const monitor = new EventLoopMonitor(20);
+  const engineRpc = new TradingEngineRpcClient(tradingEngineUrl, "maintenance-worker");
+  let isDraining = false;
+  let lastReport = null;
+  const runCycle = async () => {
+    if (isDraining) return;
+    try {
+      lastReport = await engineRpc.runMaintenanceCycle();
+    } catch {
+    }
+  };
+  const pushHeartbeat = async (status = "HEALTHY") => {
+    try {
+      const t = monitor.sample();
+      await engineRpc.sendHeartbeat({
+        workerId,
+        serviceRole: "maintenance-worker",
+        pid: process.pid,
+        status,
+        cpuPct: t.cpuPct,
+        eventLoopLagMs: t.eventLoopLagMeanMs,
+        eventLoopLagP99Ms: t.eventLoopLagP99Ms,
+        memoryRssMb: t.memoryRssMb,
+        heapUsedMb: t.heapUsedMb,
+        activeJobs: 0,
+        concurrencyLimit: 1,
+        startedAt,
+        meta: { lastReport }
+      });
+    } catch {
+    }
+  };
+  const cycleTimer = setInterval(() => void runCycle(), intervalMs);
+  const heartbeatTimer = setInterval(() => void pushHeartbeat(isDraining ? "DRAINING" : "HEALTHY"), 5e3);
+  void runCycle();
+  void pushHeartbeat("HEALTHY");
+  const app = express5();
+  app.get("/health", (_req, res) => {
+    const t = monitor.sample();
+    res.json({
+      status: isDraining ? "DRAINING" : "UP",
+      serviceRole: "maintenance-worker",
+      workerId,
+      pid: process.pid,
+      cpuPct: t.cpuPct,
+      eventLoopLagMs: t.eventLoopLagMeanMs,
+      memoryRssMb: t.memoryRssMb,
+      lastReport
+    });
+  });
+  const server = http5.createServer(app);
+  await new Promise((resolve) => {
+    server.listen(requestedPort, "0.0.0.0", () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  console.log(`[MaintenanceWorker] Isolated maintenance-worker (${workerId}) running on :${actualPort}`);
+  if (typeof process.send === "function") {
+    process.send({ type: "ready", role: "maintenance-worker", workerId, port: actualPort });
+  }
+  const stop = async () => {
+    isDraining = true;
+    clearInterval(cycleTimer);
+    clearInterval(heartbeatTimer);
+    await engineRpc.markWorkerStopped(workerId).catch(() => {
+    });
+    monitor.stop();
+    await new Promise((resolve) => server.close(() => resolve()));
+  };
+  return { workerId, port: actualPort, stop };
+}
+var isDirectMain4 = process.argv[1] && process.argv[1].endsWith("maintenanceWorker.ts");
+if (isDirectMain4) {
+  let handle = null;
+  startMaintenanceWorker().then((h) => {
+    handle = h;
+  }).catch((err) => {
+    console.error("[MaintenanceWorker] Fatal startup error:", err);
+    process.exit(1);
+  });
+  const shutdown = async () => {
+    if (handle) await handle.stop();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+// src/server/app.ts
+async function bootstrap() {
+  const role = (process.env.SERVICE_ROLE || "exchange-api").trim();
+  if (role === "trading-engine") {
+    const handle = await startTradingEngine();
+    const shutdown = async () => {
+      await handle.stop();
+      process.exit(0);
+    };
+    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => void shutdown());
+    return;
+  }
+  if (role === "bot-worker") {
+    const handle = await startBotWorker();
+    const shutdown = async () => {
+      await handle.stop();
+      process.exit(0);
+    };
+    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => void shutdown());
+    return;
+  }
+  if (role === "market-data-worker") {
+    const handle = await startMarketDataWorker();
+    const shutdown = async () => {
+      await handle.stop();
+      process.exit(0);
+    };
+    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => void shutdown());
+    return;
+  }
+  if (role === "maintenance-worker") {
+    const handle = await startMaintenanceWorker();
+    const shutdown = async () => {
+      await handle.stop();
+      process.exit(0);
+    };
+    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => void shutdown());
+    return;
+  }
+  await startExchangeApi();
 }
 bootstrap().catch((err) => {
   console.error("Fatal bootstrap error:", err);

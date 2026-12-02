@@ -269,3 +269,81 @@ export interface VolumeBotDTO {
   createdAt: number;
   updatedAt: number;
 }
+
+export type ServiceRole =
+  | 'exchange-api'
+  | 'trading-engine'
+  | 'bot-worker'
+  | 'market-data-worker'
+  | 'maintenance-worker'
+  | 'all';
+
+export type BotJobType =
+  | 'MM_BOT_TICK'
+  | 'VOLUME_BOT_TICK'
+  | 'MAINTENANCE_RECLAIM'
+  | 'MAINTENANCE_RECONCILE';
+
+export type BotJobStatus =
+  | 'PENDING'
+  | 'CLAIMED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'DEAD_LETTER';
+
+export interface BotJobRow {
+  id: string;
+  bot_id: string;
+  bot_type: BotJobType;
+  user_id: string;
+  environment: string;
+  idempotency_key: string;
+  status: BotJobStatus;
+  priority: number;
+  payload_json: string;
+  retry_count: number;
+  max_retries: number;
+  next_run_at: number;
+  worker_id: string | null;
+  locked_until: number | null;
+  started_at: number | null;
+  finished_at: number | null;
+  failure_reason: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkerHeartbeatRow {
+  worker_id: string;
+  service_role: ServiceRole;
+  pid: number;
+  hostname: string;
+  status: 'STARTING' | 'HEALTHY' | 'DEGRADED' | 'DRAINING' | 'STOPPED';
+  cpu_pct: number;
+  event_loop_lag_ms: number;
+  event_loop_lag_p99_ms: number;
+  memory_rss_mb: number;
+  heap_used_mb: number;
+  active_jobs: number;
+  concurrency_limit: number;
+  last_heartbeat_at: number;
+  started_at: number;
+  meta_json: string | null;
+}
+
+export type OutboxEventStatus = 'PENDING' | 'PUBLISHED' | 'DEAD_LETTER';
+
+export interface OutboxEventRow {
+  id: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  event_type: string;
+  topic: string;
+  payload_json: string;
+  status: OutboxEventStatus;
+  retry_count: number;
+  created_at: number;
+  published_at: number | null;
+}
+

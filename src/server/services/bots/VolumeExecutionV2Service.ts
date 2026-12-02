@@ -3,7 +3,7 @@ import { DatabaseManager } from '../../db/database';
 import { LedgerService } from '../../ledger/ledgerService';
 import { EngineManager } from '../../engine/engineManager';
 import { MarketPairConfig } from '../../engine/matchingEngine';
-import { PriceAggregatorWorker } from '../../workers/priceAggregatorWorker';
+import { IMarketDataProvider } from '../../isolation/serviceClients';
 import { PrecisionMath } from '../../ledger/PrecisionMath';
 import { resolveReferencePriceFromAggregate } from '../../../simulation/quantLadder';
 import {
@@ -85,9 +85,11 @@ export class VolumeExecutionV2Service {
   private dbMgr: DatabaseManager;
   private ledger: LedgerService;
   private engineManager: EngineManager;
-  private priceAggregator?: PriceAggregatorWorker;
+  private priceAggregator?: IMarketDataProvider;
 
   private isRunning: boolean = false;
+  private isDraining: boolean = false;
+  private inFlightPromise: Promise<void> | null = null;
   private loopInterval: NodeJS.Timeout | null = null;
   private processingBotIds: Set<string> = new Set();
 
@@ -95,7 +97,7 @@ export class VolumeExecutionV2Service {
     dbMgr: DatabaseManager,
     ledger: LedgerService,
     engineManager: EngineManager,
-    priceAggregator?: PriceAggregatorWorker
+    priceAggregator?: IMarketDataProvider
   ) {
     this.dbMgr = dbMgr;
     this.ledger = ledger;
@@ -103,18 +105,20 @@ export class VolumeExecutionV2Service {
     this.priceAggregator = priceAggregator;
   }
 
-  public setPriceAggregator(aggregator: PriceAggregatorWorker): void {
+  public setPriceAggregator(aggregator: IMarketDataProvider): void {
     this.priceAggregator = aggregator;
   }
 
   public start(intervalMs: number = 1000): void {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isDraining = false;
     this.recoverAll().catch((err) => {
       console.error('[VolumeExecutionV2Service] Startup recovery error:', err);
     });
     this.loopInterval = setInterval(() => {
-      this.executeSchedulerTick().catch((err) => {
+      if (this.isDraining) return;
+      this.inFlightPromise = this.executeSchedulerTick().catch((err) => {
         console.error('[VolumeExecutionV2Service] Scheduler tick error:', err);
       });
     }, Math.max(250, intervalMs));
@@ -125,6 +129,17 @@ export class VolumeExecutionV2Service {
     if (this.loopInterval) {
       clearInterval(this.loopInterval);
       this.loopInterval = null;
+    }
+  }
+
+  public async drainAndStop(timeoutMs: number = 10_000): Promise<void> {
+    this.isDraining = true;
+    this.stop();
+    if (this.inFlightPromise) {
+      await Promise.race([
+        this.inFlightPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
     }
   }
 

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from '../utils/i18n';
+import { safeJsonFetch } from '../utils/safeFetch';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -29,13 +30,14 @@ export const KycView: React.FC = () => {
 
   const fetchKycStatus = async () => {
     try {
-      const res = await fetch('/api/kyc/me');
-      const data = await res.json();
-      if (data.success) {
-        setKycData(data);
+      const result = await safeJsonFetch('/api/kyc/me');
+      if (result.ok && result.data?.success) {
+        setKycData(result.data);
+      } else if (result.status !== 401 && result.error) {
+        setMessage({ type: 'error', text: result.error });
       }
-    } catch (err) {
-      console.error('Failed to load KYC status:', err);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'Failed to load KYC status' });
     } finally {
       setLoading(false);
     }
@@ -51,14 +53,13 @@ export const KycView: React.FC = () => {
     setMessage(null);
 
     try {
-      const res = await fetch('/api/kyc/submit', {
+      const result = await safeJsonFetch('/api/kyc/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to submit KYC application');
+      if (!result.ok || !result.data?.success) {
+        throw new Error(result.data?.error || result.error || 'Failed to submit KYC application');
       }
       setMessage({ type: 'success', text: 'KYC application submitted successfully!' });
       await fetchKycStatus();
@@ -72,7 +73,7 @@ export const KycView: React.FC = () => {
   const handleSimulateSumsub = async (decision: 'GREEN' | 'RED') => {
     if (!kycData?.application?.vendor_reference) return;
     try {
-      const res = await fetch('/api/kyc/sumsub-webhook', {
+      const result = await safeJsonFetch('/api/kyc/sumsub-webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -81,10 +82,11 @@ export const KycView: React.FC = () => {
           moderationComment: decision === 'RED' ? 'Facial mismatch detected in selfie' : undefined,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         setMessage({ type: 'success', text: `Sumsub Webhook Simulated: ${decision === 'GREEN' ? 'Approved' : 'Rejected'}` });
         await fetchKycStatus();
+      } else {
+        setMessage({ type: 'error', text: result.data?.error || result.error || 'Webhook simulation failed' });
       }
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message });

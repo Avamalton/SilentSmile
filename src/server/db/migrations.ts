@@ -512,6 +512,65 @@ CREATE INDEX IF NOT EXISTS idx_vol_bot_trades_bot ON volume_bot_trades(bot_id, t
 CREATE INDEX IF NOT EXISTS idx_vol_bot_logs_bot ON volume_bot_logs(bot_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_vol_bot_sim_bot ON volume_bot_sim_events(bot_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_vol_bot_cfg_hist ON volume_bot_config_versions(bot_id, config_version);
+
+-- 12. PHASE 1 WORKLOAD ISOLATION: DURABLE BOT JOB QUEUE, WORKER HEARTBEATS & TRANSACTIONAL OUTBOX
+CREATE TABLE IF NOT EXISTS bot_jobs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    bot_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    environment TEXT NOT NULL DEFAULT 'DEMO',
+    idempotency_key TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    priority INTEGER NOT NULL DEFAULT 100,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    next_run_at INTEGER NOT NULL,
+    worker_id TEXT,
+    locked_until INTEGER,
+    started_at INTEGER,
+    finished_at INTEGER,
+    failure_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT PRIMARY KEY,
+    service_role TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'HEALTHY',
+    cpu_pct REAL NOT NULL DEFAULT 0,
+    event_loop_lag_ms REAL NOT NULL DEFAULT 0,
+    event_loop_lag_p99_ms REAL NOT NULL DEFAULT 0,
+    memory_rss_mb REAL NOT NULL DEFAULT 0,
+    heap_used_mb REAL NOT NULL DEFAULT 0,
+    active_jobs INTEGER NOT NULL DEFAULT 0,
+    concurrency_limit INTEGER NOT NULL DEFAULT 1,
+    last_heartbeat_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    meta_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id TEXT PRIMARY KEY,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    published_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_jobs_claim ON bot_jobs(status, next_run_at, locked_until);
+CREATE INDEX IF NOT EXISTS idx_bot_jobs_bot ON bot_jobs(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_role ON worker_heartbeats(service_role, last_heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at);
 `;
 
 export async function runMigrations(dbMgr: DatabaseManager): Promise<void> {

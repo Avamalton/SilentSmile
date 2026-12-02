@@ -1,8 +1,27 @@
 # SilentSmile Exchange — Panduan Deploy AWS EC2 (`ncue.fun`)
 
-**SilentSmile Exchange** adalah platform simulasi spot exchange institusional (tema *Emerald Noir*) lengkap dengan Matching Engine CLOB, Market Maker Bot Station, Volume Execution Engine, WebSocket real-time (`/ws`), dan persistence SQLite (`data/silentsmile.db`).
+**SilentSmile Exchange** adalah platform spot exchange institusional (tema *Emerald Noir*) lengkap dengan Matching Engine CLOB, Market Maker Bot Station, Volume Execution Engine, WebSocket real-time (`/ws`), dan arsitektur **Phase 1 Isolated Workers** (pemisahan event loop antara `exchange-api`, `trading-engine`, `bot-worker`, `market-data-worker`, dan `maintenance-worker` pada satu ECS server).
 
+> **Arsitektur Phase 1:** Lihat `ARCHITECTURE_PHASE1.md` untuk diagram lengkap dan gunakan `docker-compose.ecs.yml` untuk menjalankan seluruh 5 proses terisolasi + Nginx + Postgres + Redis di satu server ECS dengan batasan CPU/RAM agar bot tidak mengganggu performa API/Order Book.
 > **Catatan Simulasi:** Seluruh saldo, pair IDR, eksekusi order, dan likuiditas di aplikasi ini adalah lingkungan **DEMO / SIMULASI** (tidak terhubung ke custody blockchain atau fiat real).
+
+---
+
+## 0. Menjalankan Arsitektur Terisolasi (Docker Compose Single-ECS — Direkomendasikan)
+
+```bash
+cp .env.example .env
+# Edit .env dan isi JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, INTERNAL_SERVICE_SECRET, POSTGRES_PASSWORD
+docker compose -f docker-compose.ecs.yml up -d --build
+docker compose -f docker-compose.ecs.yml ps
+```
+
+Atau menjalankan per-proses langsung dengan Node/PM2:
+- `npm run start:api` (`SERVICE_ROLE=exchange-api`, port `3000`)
+- `npm run start:engine` (`SERVICE_ROLE=trading-engine`, port `3001`)
+- `npm run start:market-data` (`SERVICE_ROLE=market-data-worker`, port `3002`)
+- `npm run start:bot-worker` (`SERVICE_ROLE=bot-worker`, port `3003`, `--max-old-space-size=384`)
+- `npm run start:maintenance` (`SERVICE_ROLE=maintenance-worker`, port `3004`, `--max-old-space-size=256`)
 
 ---
 

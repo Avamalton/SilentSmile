@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from '../utils/i18n';
+import { safeJsonFetch } from '../utils/safeFetch';
 import {
   Shield,
   Smartphone,
@@ -28,19 +29,17 @@ export const SecurityView: React.FC = () => {
   const fetchSecurityData = async () => {
     try {
       const [userRes, sesRes] = await Promise.all([
-        fetch('/api/auth/me'),
-        fetch('/api/auth/sessions'),
+        safeJsonFetch('/api/auth/me'),
+        safeJsonFetch('/api/auth/sessions'),
       ]);
-      const userData = await userRes.json();
-      const sesData = await sesRes.json();
 
-      if (userData.success) setUser(userData.user);
-      if (sesData.success) {
-        setSessions(sesData.sessions || []);
-        setCurrentSessionId(sesData.currentSessionId || '');
+      if (userRes.ok && userRes.data?.success) setUser(userRes.data.user);
+      if (sesRes.ok && sesRes.data?.success) {
+        setSessions(sesRes.data.sessions || []);
+        setCurrentSessionId(sesRes.data.currentSessionId || '');
       }
-    } catch (err) {
-      console.error('Failed to load security settings:', err);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'Failed to load security settings' });
     } finally {
       setLoading(false);
     }
@@ -52,10 +51,11 @@ export const SecurityView: React.FC = () => {
 
   const handleStart2FASetup = async () => {
     try {
-      const res = await fetch('/api/auth/2fa/setup', { method: 'POST' });
-      const data = await res.json();
-      if (data.success) {
-        setTotpSetup(data);
+      const result = await safeJsonFetch('/api/auth/2fa/setup', { method: 'POST' });
+      if (result.ok && result.data?.success) {
+        setTotpSetup(result.data);
+      } else {
+        setMessage({ type: 'error', text: result.data?.error || result.error || 'Failed to initialize 2FA setup' });
       }
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message });
@@ -64,14 +64,13 @@ export const SecurityView: React.FC = () => {
 
   const handleEnable2FA = async () => {
     try {
-      const res = await fetch('/api/auth/2fa/enable', {
+      const result = await safeJsonFetch('/api/auth/2fa/enable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: totpCode }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to verify OTP code');
+      if (!result.ok || !result.data?.success) {
+        throw new Error(result.data?.error || result.error || 'Failed to verify OTP code');
       }
       setMessage({ type: 'success', text: '2FA TOTP successfully activated!' });
       setTotpSetup(null);
@@ -86,14 +85,13 @@ export const SecurityView: React.FC = () => {
     const code = prompt('Enter your 6-digit 2FA code to disable 2FA:');
     if (!code) return;
     try {
-      const res = await fetch('/api/auth/2fa/disable', {
+      const result = await safeJsonFetch('/api/auth/2fa/disable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Invalid 2FA code');
+      if (!result.ok || !result.data?.success) {
+        throw new Error(result.data?.error || result.error || 'Invalid 2FA code');
       }
       setMessage({ type: 'success', text: '2FA has been disabled.' });
       await fetchSecurityData();
@@ -104,15 +102,16 @@ export const SecurityView: React.FC = () => {
 
   const handleRevokeSession = async (sessionId: string) => {
     try {
-      const res = await fetch('/api/auth/sessions/revoke', {
+      const result = await safeJsonFetch('/api/auth/sessions/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         setMessage({ type: 'success', text: 'Session successfully revoked.' });
         await fetchSecurityData();
+      } else {
+        setMessage({ type: 'error', text: result.data?.error || result.error || 'Failed to revoke session' });
       }
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message });

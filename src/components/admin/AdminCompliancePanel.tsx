@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { safeJsonFetch } from '../../utils/safeFetch';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -29,23 +30,16 @@ export const AdminCompliancePanel: React.FC<{ onSuccessNotice?: (msg: string) =>
     setLoading(true);
     try {
       const [kycRes, wtdRes, usersRes, amlRes] = await Promise.all([
-        fetch('/api/admin/kyc/pending'),
-        fetch('/api/admin/withdrawals/pending'),
-        fetch('/api/admin/users'),
-        fetch('/api/admin/compliance-alerts'),
+        safeJsonFetch('/api/admin/kyc/pending'),
+        safeJsonFetch('/api/admin/withdrawals/pending'),
+        safeJsonFetch('/api/admin/users'),
+        safeJsonFetch('/api/admin/compliance-alerts'),
       ]);
 
-      const [kycData, wtdData, usersData, amlData] = await Promise.all([
-        kycRes.json(),
-        wtdRes.json(),
-        usersRes.json(),
-        amlRes.json(),
-      ]);
-
-      if (kycData.success) setKycPending(kycData.applications || []);
-      if (wtdData.success) setWithdrawalsPending(wtdData.withdrawals || []);
-      if (usersData.success) setUsers(usersData.users || []);
-      if (amlData.success) setAmlAlerts(amlData.alerts || []);
+      if (kycRes.ok && kycRes.data?.success) setKycPending(kycRes.data.applications || []);
+      if (wtdRes.ok && wtdRes.data?.success) setWithdrawalsPending(wtdRes.data.withdrawals || []);
+      if (usersRes.ok && usersRes.data?.success) setUsers(usersRes.data.users || []);
+      if (amlRes.ok && amlRes.data?.success) setAmlAlerts(amlRes.data.alerts || []);
     } catch (err) {
       console.error('Failed to fetch compliance data:', err);
     } finally {
@@ -66,35 +60,33 @@ export const AdminCompliancePanel: React.FC<{ onSuccessNotice?: (msg: string) =>
     }
 
     try {
-      const res = await fetch('/api/admin/kyc/review', {
+      const result = await safeJsonFetch('/api/admin/kyc/review', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ applicationId, decision, rejectReason }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         onSuccessNotice?.(`Aplikasi KYC berhasil di-${decision === 'approved' ? 'setujui' : 'tolak'}.`);
         fetchAdminData();
       }
     } catch (err: any) {
-      alert(err.message);
+      console.error('KYC review failed:', err);
     }
   };
 
   const handleApproveWithdrawal = async (withdrawalId: string) => {
     try {
-      const res = await fetch('/api/admin/withdrawals/approve', {
+      const result = await safeJsonFetch('/api/admin/withdrawals/approve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ withdrawalId }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         onSuccessNotice?.(`Penarikan ${withdrawalId} berhasil disetujui & dieksekusi di ledger!`);
         fetchAdminData();
       }
     } catch (err: any) {
-      alert(err.message);
+      console.error('Approve withdrawal failed:', err);
     }
   };
 
@@ -102,18 +94,17 @@ export const AdminCompliancePanel: React.FC<{ onSuccessNotice?: (msg: string) =>
     const reason = prompt('Alasan penolakan penarikan dana:');
     if (!reason) return;
     try {
-      const res = await fetch('/api/admin/withdrawals/reject', {
+      const result = await safeJsonFetch('/api/admin/withdrawals/reject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ withdrawalId, reason }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         onSuccessNotice?.(`Penarikan ${withdrawalId} ditolak. Saldo dikembalikan ke Available.`);
         fetchAdminData();
       }
     } catch (err: any) {
-      alert(err.message);
+      console.error('Reject withdrawal failed:', err);
     }
   };
 
@@ -123,30 +114,28 @@ export const AdminCompliancePanel: React.FC<{ onSuccessNotice?: (msg: string) =>
     if (!reason) return;
 
     try {
-      const res = await fetch(endpoint, {
+      const result = await safeJsonFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ targetUserId: userId, reason }),
       });
-      const data = await res.json();
-      if (data.success) {
-        onSuccessNotice?.(data.message);
+      if (result.ok && result.data?.success) {
+        onSuccessNotice?.(result.data.message);
         fetchAdminData();
       }
     } catch (err: any) {
-      alert(err.message);
+      console.error('Freeze toggle failed:', err);
     }
   };
 
   const handleRunLedgerAudit = async () => {
     try {
-      const res = await fetch('/api/admin/ledger-audit');
-      const data = await res.json();
-      if (data.success) {
-        setLedgerAuditResult(data.audit);
+      const result = await safeJsonFetch('/api/admin/ledger-audit');
+      if (result.ok && result.data?.success) {
+        setLedgerAuditResult(result.data.audit);
       }
     } catch (err: any) {
-      alert(err.message);
+      console.error('Ledger audit failed:', err);
     }
   };
 

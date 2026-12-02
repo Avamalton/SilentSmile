@@ -17,6 +17,17 @@ import {
   createVolumeExecutionV2Router,
   createMMConsoleVolumeBotAdapter,
 } from './routes/volumeExecutionV2';
+import { IMarketDataProvider } from './isolation/serviceClients';
+import { BotJobQueueService } from './isolation/botJobQueueService';
+import { WorkerHeartbeatService } from './isolation/workerHeartbeatService';
+import { OutboxService } from './isolation/outboxService';
+
+export interface ApiRouterIsolationDeps {
+  marketDataProvider?: IMarketDataProvider;
+  jobQueue?: BotJobQueueService;
+  heartbeatService?: WorkerHeartbeatService;
+  outboxService?: OutboxService;
+}
 
 export function createApiRouter(
   dbMgr: DatabaseManager,
@@ -27,11 +38,24 @@ export function createApiRouter(
   walletService: WalletService,
   apiKeyService: ApiKeyService,
   complianceService: ComplianceService,
-  metricsCollector: MetricsCollector
+  metricsCollector: MetricsCollector,
+  isolationDeps: ApiRouterIsolationDeps = {}
 ): Router {
   const router = Router();
   const listingService = new ListingService(dbMgr, ledgerService, engineManager);
   const { requireAuth, requireRole, requireKyc } = createAuthMiddleware(authService);
+  const jobQueue = isolationDeps.jobQueue || new BotJobQueueService(dbMgr);
+  const heartbeatService = isolationDeps.heartbeatService || new WorkerHeartbeatService(dbMgr);
+  const outboxService = isolationDeps.outboxService || new OutboxService(dbMgr);
+
+  const resolveMarketDataProvider = (): IMarketDataProvider | null => {
+    if (isolationDeps.marketDataProvider) return isolationDeps.marketDataProvider;
+    try {
+      return WorkerSupervisor.getInstance().priceAggregator;
+    } catch {
+      return null;
+    }
+  };
 
   // Helper for audit logging
   const logAudit = (req: Request, action: string, resource: string, payload?: any) => {
@@ -1440,7 +1464,18 @@ export function createApiRouter(
       try {
         const supervisor = WorkerSupervisor.getInstance();
         await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
-      } catch {}
+      } catch {
+        // Cancel open orders belonging to bot account directly via EngineManager when isolated
+        const openOrds = dbMgr.query<any>(
+          "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+          [bot.account_id, bot.target_market_symbol]
+        );
+        for (const o of openOrds) {
+          try {
+            await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+          } catch {}
+        }
+      }
 
       dbMgr.execute('DELETE FROM mm_bots WHERE id = ?', [req.params.id]);
       logAudit(req, 'DELETE_MM_BOT', `bot:${req.params.id}`, { name: bot.name });
@@ -1466,7 +1501,17 @@ export function createApiRouter(
         try {
           const supervisor = WorkerSupervisor.getInstance();
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
-        } catch {}
+        } catch {
+          const openOrds = dbMgr.query<any>(
+            "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+            [bot.account_id, bot.target_market_symbol]
+          );
+          for (const o of openOrds) {
+            try {
+              await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+            } catch {}
+          }
+        }
       }
 
       dbMgr.execute(
@@ -1478,7 +1523,18 @@ export function createApiRouter(
         try {
           const supervisor = WorkerSupervisor.getInstance();
           supervisor.mmBotWorker.executeCycle().catch(() => {});
-        } catch {}
+        } catch {
+          // When isolated, enqueue durable bot job for the dedicated bot-worker process
+          try {
+            jobQueue.enqueueJob({
+              botId: bot.id,
+              botType: 'MM_BOT_TICK',
+              userId: bot.account_id,
+              idempotencyKey: `mm_start_${bot.id}_${Math.floor(Date.now() / 1000)}`,
+              priority: 10,
+            });
+          } catch {}
+        }
       }
 
       logAudit(req, `MM_BOT_${action}`, `bot:${req.params.id}`, { previousStatus: bot.status, nextStatus });
@@ -1498,7 +1554,19 @@ export function createApiRouter(
         for (const bot of runningBots) {
           await supervisor.mmBotWorker.cancelOrdersForBot(bot.id, bot.account_id, bot.target_market_symbol);
         }
-      } catch {}
+      } catch {
+        for (const bot of runningBots) {
+          const openOrds = dbMgr.query<any>(
+            "SELECT id FROM orders WHERE user_id = ? AND pair_id = ? AND status IN ('NEW', 'OPEN', 'PARTIALLY_FILLED')",
+            [bot.account_id, bot.target_market_symbol]
+          );
+          for (const o of openOrds) {
+            try {
+              await engineManager.cancelOrder(bot.target_market_symbol, o.id, bot.account_id);
+            } catch {}
+          }
+        }
+      }
 
       dbMgr.execute(
         "UPDATE mm_bots SET status = 'STOPPED', active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ?",
@@ -1570,17 +1638,19 @@ export function createApiRouter(
       }
 
       try {
-        const supervisor = WorkerSupervisor.getInstance();
-        let fx = supervisor.priceAggregator.getFxRate();
-        if (fx.source !== 'COINGECKO_FEED') {
-          fx = await supervisor.priceAggregator.refreshUsdtFromCoinGecko(false);
+        const mdProvider = resolveMarketDataProvider();
+        if (mdProvider) {
+          let fx = mdProvider.getFxRate();
+          if (fx.source !== 'COINGECKO_FEED') {
+            fx = await mdProvider.refreshUsdtFromCoinGecko(false);
+          }
+          return res.json({
+            success: true,
+            rate: fx.usdtIdrRate,
+            source: fx.source,
+            expiresAt: fx.expiresAt,
+          });
         }
-        return res.json({
-          success: true,
-          rate: fx.usdtIdrRate,
-          source: fx.source,
-          expiresAt: fx.expiresAt,
-        });
       } catch {}
 
       return res.json({
@@ -1610,8 +1680,8 @@ export function createApiRouter(
       );
 
       try {
-        const supervisor = WorkerSupervisor.getInstance();
-        supervisor.priceAggregator.setFxRate(numRate, source || 'MANUAL_ADMIN', req.user!.userId);
+        const mdProvider = resolveMarketDataProvider();
+        mdProvider?.setFxRate(numRate, source || 'MANUAL_ADMIN', req.user!.userId);
       } catch {}
 
       logAudit(req, 'SET_MANUAL_FX_RATE', 'USDT/IDR', { rate: numRate, source, expiresAt });
@@ -1634,6 +1704,15 @@ export function createApiRouter(
 
   router.get('/mm/feeds/live', (_req: Request, res: Response) => {
     try {
+      const mdProvider = resolveMarketDataProvider();
+      if (mdProvider) {
+        return res.json({
+          success: true,
+          isRunning: true,
+          feedHealth: mdProvider.getFeedHealth(),
+          aggregatedPrices: mdProvider.getAllAggregatedPrices(),
+        });
+      }
       const supervisor = WorkerSupervisor.getInstance();
       res.json({ success: true, ...supervisor.getStatus() });
     } catch (err: any) {
@@ -1647,8 +1726,31 @@ export function createApiRouter(
 
   router.get('/mm/workers/status', requireAuth, (_req: Request, res: Response) => {
     try {
+      const mdProvider = resolveMarketDataProvider();
+      const heartbeats = heartbeatService.listHeartbeats();
+      const queueStats = jobQueue.getQueueStats();
+      const outboxStats = outboxService.getStats();
+      if (mdProvider) {
+        return res.json({
+          success: true,
+          isRunning: true,
+          isolatedMode: true,
+          feedHealth: mdProvider.getFeedHealth(),
+          aggregatedPrices: mdProvider.getAllAggregatedPrices(),
+          heartbeats,
+          queueStats,
+          outboxStats,
+        });
+      }
       const supervisor = WorkerSupervisor.getInstance();
-      res.json({ success: true, ...supervisor.getStatus() });
+      res.json({
+        success: true,
+        ...supervisor.getStatus(),
+        isolatedMode: false,
+        heartbeats,
+        queueStats,
+        outboxStats,
+      });
     } catch (err: any) {
       res.status(503).json({
         success: false,
@@ -1660,6 +1762,42 @@ export function createApiRouter(
   });
 
   // ==========================================
+  // 11B. ADMIN WORKER & QUEUE ISOLATION TELEMETRY
+  // ==========================================
+  router.get('/admin/workers/status', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
+    try {
+      res.json({
+        success: true,
+        heartbeats: heartbeatService.listHeartbeats(),
+        queueStats: jobQueue.getQueueStats(),
+        outboxStats: outboxService.getStats(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/admin/workers/dead-letter', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+    try {
+      const limit = Number(req.query.limit || 100);
+      res.json({ success: true, jobs: jobQueue.listDeadLetterJobs(limit) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/admin/workers/dead-letter/:id/requeue', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+    try {
+      const job = jobQueue.requeueDeadLetterJob(req.params.id);
+      if (!job) return res.status(404).json({ success: false, error: 'Dead-letter job not found' });
+      logAudit(req, 'REQUEUE_DEAD_LETTER_JOB', `bjob:${req.params.id}`);
+      res.json({ success: true, job });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  // ==========================================
   // 12. VOLUME EXECUTION V2 ENGINE & MM CONSOLE ADAPTER
   // ==========================================
   let fallbackVolumeService: VolumeExecutionV2Service | null = null;
@@ -1667,8 +1805,16 @@ export function createApiRouter(
     try {
       return WorkerSupervisor.getInstance().volumeExecutionService;
     } catch {
+      const mdProvider = resolveMarketDataProvider();
       if (!fallbackVolumeService) {
-        fallbackVolumeService = new VolumeExecutionV2Service(dbMgr, ledgerService, engineManager);
+        fallbackVolumeService = new VolumeExecutionV2Service(
+          dbMgr,
+          ledgerService,
+          engineManager,
+          mdProvider || undefined
+        );
+      } else if (mdProvider) {
+        fallbackVolumeService.setPriceAggregator(mdProvider);
       }
       return fallbackVolumeService;
     }

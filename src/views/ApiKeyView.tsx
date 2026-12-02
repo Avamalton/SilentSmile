@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from '../utils/i18n';
+import { safeJsonFetch } from '../utils/safeFetch';
 import {
   KeyRound,
   Shield,
@@ -22,6 +23,7 @@ export const ApiKeyView: React.FC = () => {
   const [createdKeyResult, setCreatedKeyResult] = useState<any>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [form, setForm] = useState({
     permissions: ['read', 'trade'],
@@ -31,13 +33,15 @@ export const ApiKeyView: React.FC = () => {
 
   const fetchKeys = async () => {
     try {
-      const res = await fetch('/api/keys');
-      const data = await res.json();
-      if (data.success) {
-        setKeys(data.keys || []);
+      const result = await safeJsonFetch('/api/keys');
+      if (result.ok && result.data?.success) {
+        setKeys(result.data.keys || []);
+        setErrorMessage(null);
+      } else if (result.status !== 401 && result.error) {
+        setErrorMessage(result.error);
       }
-    } catch (err) {
-      console.error('Failed to load API keys:', err);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to load API keys');
     } finally {
       setLoading(false);
     }
@@ -49,38 +53,40 @@ export const ApiKeyView: React.FC = () => {
 
   const handleCreateKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMessage(null);
     try {
-      const res = await fetch('/api/keys/create', {
+      const result = await safeJsonFetch('/api/keys/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to create API key');
+      if (!result.ok || !result.data?.success) {
+        throw new Error(result.data?.error || result.error || 'Failed to create API key');
       }
-      setCreatedKeyResult(data.apiKey);
+      setCreatedKeyResult(result.data.apiKey);
       setShowCreateModal(false);
       await fetchKeys();
     } catch (err: any) {
-      alert(err.message);
+      setErrorMessage(err.message);
     }
   };
 
   const handleRevokeKey = async (keyId: string) => {
     if (!confirm(`Are you sure you want to revoke key ${keyId}?`)) return;
+    setErrorMessage(null);
     try {
-      const res = await fetch('/api/keys/revoke', {
+      const result = await safeJsonFetch('/api/keys/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ keyId }),
       });
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         await fetchKeys();
+      } else {
+        throw new Error(result.data?.error || result.error || 'Failed to revoke API key');
       }
     } catch (err: any) {
-      alert(err.message);
+      setErrorMessage(err.message);
     }
   };
 
@@ -104,6 +110,13 @@ export const ApiKeyView: React.FC = () => {
           {t('api_create')}
         </button>
       </div>
+
+      {errorMessage && (
+        <div className="p-3 rounded-lg border bg-[#EF6464]/10 border-[#EF6464]/40 text-[#EF6464] text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
 
       {/* Security Notice: Withdrawals Disabled by Policy */}
       <div className="bg-[#142019] p-4 rounded-lg border border-[#EAB866]/35 flex items-start gap-3">

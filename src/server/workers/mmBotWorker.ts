@@ -1,7 +1,7 @@
 import { DatabaseManager } from '../db/database';
 import { LedgerService } from '../ledger/ledgerService';
 import { EngineManager } from '../engine/engineManager';
-import { PriceAggregatorWorker } from './priceAggregatorWorker';
+import { IMarketDataProvider } from '../isolation/serviceClients';
 import { MMConsoleBot } from '../../simulation/mmConsoleTypes';
 import { buildQuantBotLadder, resolveReferencePriceFromAggregate } from '../../simulation/quantLadder';
 
@@ -9,9 +9,11 @@ export class MMBotWorker {
   private dbMgr: DatabaseManager;
   private ledger: LedgerService;
   private engineManager: EngineManager;
-  private priceAggregator: PriceAggregatorWorker;
+  private priceAggregator: IMarketDataProvider;
 
   private isRunning: boolean = false;
+  private isDraining: boolean = false;
+  private inFlightPromise: Promise<void> | null = null;
   private loopInterval: NodeJS.Timeout | null = null;
   private botExecutionTimes: Map<string, number> = new Map();
   private botActiveOrderIds: Map<string, Set<string>> = new Map();
@@ -20,7 +22,7 @@ export class MMBotWorker {
     dbMgr: DatabaseManager,
     ledger: LedgerService,
     engineManager: EngineManager,
-    priceAggregator: PriceAggregatorWorker
+    priceAggregator: IMarketDataProvider
   ) {
     this.dbMgr = dbMgr;
     this.ledger = ledger;
@@ -28,13 +30,18 @@ export class MMBotWorker {
     this.priceAggregator = priceAggregator;
   }
 
+  public setPriceAggregator(priceAggregator: IMarketDataProvider): void {
+    this.priceAggregator = priceAggregator;
+  }
+
   public start() {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isDraining = false;
 
     // Check bots every 1000ms
     this.loopInterval = setInterval(() => {
-      this.executeCycle().catch((err) => {
+      this.inFlightPromise = this.executeCycle().catch((err) => {
         console.error('[MMBotWorker] Execution cycle error:', err);
       });
     }, 1000);
@@ -46,6 +53,40 @@ export class MMBotWorker {
       clearInterval(this.loopInterval);
       this.loopInterval = null;
     }
+  }
+
+  public async drainAndStop(timeoutMs: number = 10_000): Promise<void> {
+    this.isDraining = true;
+    this.stop();
+    if (this.inFlightPromise) {
+      await Promise.race([
+        this.inFlightPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+    }
+  }
+
+  public async executeSingleBot(botId: string): Promise<void> {
+    if (this.isDraining) return;
+    const row = this.dbMgr.queryOne<any>('SELECT * FROM mm_bots WHERE id = ?', [botId]);
+    if (!row) return;
+    const bot = this.hydrateBot(row);
+    if (bot.status !== 'RUNNING' || bot.riskProfile?.killSwitchActive) {
+      const normalizedPair = bot.targetMarketSymbol.replace('_', '/');
+      const pairRow = this.dbMgr.queryOne<any>(
+        'SELECT id FROM market_pairs WHERE id = ? OR id = ? OR REPLACE(id, "/", "_") = ?',
+        [bot.targetMarketSymbol, normalizedPair, bot.targetMarketSymbol]
+      );
+      if (pairRow) {
+        await this.cancelExistingBotOrders(bot.id, bot.accountId, pairRow.id);
+        this.dbMgr.execute(
+          'UPDATE mm_bots SET active_open_orders_count = 0, total_bid_exposure = 0, total_ask_exposure = 0, updated_at = ? WHERE id = ?',
+          [Date.now(), bot.id]
+        );
+      }
+      return;
+    }
+    await this.processBot(bot);
   }
 
   public async cancelOrdersForBot(botId: string, userId: string, pairId: string): Promise<number> {
@@ -94,7 +135,7 @@ export class MMBotWorker {
     }
   }
 
-  private hydrateBot(row: any): MMConsoleBot {
+  public hydrateBot(row: any): MMConsoleBot {
     const parseJson = (val: any) => {
       if (!val) return {};
       if (typeof val === 'object') return val;

@@ -6,6 +6,11 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
+    "start:api": "SERVICE_ROLE=exchange-api node server.ts",
+    "start:engine": "SERVICE_ROLE=trading-engine node server.ts",
+    "start:bot-worker": "SERVICE_ROLE=bot-worker node --max-old-space-size=384 server.ts",
+    "start:market-data": "SERVICE_ROLE=market-data-worker node --max-old-space-size=256 server.ts",
+    "start:maintenance": "SERVICE_ROLE=maintenance-worker node --max-old-space-size=256 server.ts",
     "build": "vite build && esbuild src/server/app.ts --bundle --platform=node --format=esm --packages=external --outfile=server-dist.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server-dist.mjs",
