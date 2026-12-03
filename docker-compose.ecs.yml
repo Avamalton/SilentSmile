@@ -11,8 +11,21 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./deploy/nginx/ncue.fun.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx:/opt/silentsmile/nginx:ro
+      - ./deploy/certbot/www:/var/www/certbot
       - /etc/letsencrypt:/etc/letsencrypt:ro
+    command:
+      - /bin/sh
+      - -c
+      - |
+        if [ -f /etc/letsencrypt/live/ncue.fun/fullchain.pem ] && [ -f /etc/letsencrypt/live/ncue.fun/privkey.pem ]; then
+          cp /opt/silentsmile/nginx/ncue.fun.ssl.conf /etc/nginx/conf.d/default.conf
+          echo "[nginx] SSL certificate detected -> HTTPS (443) + HTTP->HTTPS redirect enabled"
+        else
+          cp /opt/silentsmile/nginx/ncue.fun.conf /etc/nginx/conf.d/default.conf
+          echo "[nginx] No SSL certificate yet -> HTTP (80) + ACME challenge enabled"
+        fi
+        exec nginx -g "daemon off;"
     depends_on:
       exchange-api:
         condition: service_healthy

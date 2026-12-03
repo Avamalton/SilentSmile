@@ -23,6 +23,13 @@ docker compose -f docker-compose.ecs.yml ps
 > docker compose -f docker-compose.ecs.yml up -d --build
 > ```
 
+> **Mengaktifkan HTTPS (`https://ncue.fun`):** Secara default container `silentsmile-nginx` berjalan di HTTP (`80`) sampai sertifikat SSL Let's Encrypt terpasang di `/etc/letsencrypt/live/ncue.fun/`. Setelah DNS `ncue.fun` mengarah ke IP EC2 (dan port `80` + `443` terbuka di Security Group), jalankan:
+> ```bash
+> sudo certbot certonly --webroot -w ./deploy/certbot/www -d ncue.fun -d www.ncue.fun
+> sudo docker compose -f docker-compose.ecs.yml restart nginx
+> ```
+> Container `nginx` akan otomatis mendeteksi sertifikat dan mengaktifkan HTTPS (`443`) + redirect HTTP→HTTPS.
+
 Atau menjalankan per-proses langsung dengan Node/PM2:
 - `npm run start:api` (`SERVICE_ROLE=exchange-api`, port `3000`)
 - `npm run start:engine` (`SERVICE_ROLE=trading-engine`, port `3001`)
